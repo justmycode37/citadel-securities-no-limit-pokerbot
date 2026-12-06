@@ -260,11 +260,14 @@ def _poisson(rng: random.Random, mean: float) -> int:
 def make_gamete(
     genome: dict[str, Any], rng: random.Random, base_mutation_rate: float = 0.0008,
     mutagen_multiplier: float = 1.0,
+    diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     modifier = mutation_multiplier(genome)
     rate = max(0.0, base_mutation_rate * modifier * mutagen_multiplier)
     rec_rate = phenotype(genome)["lh_recombination"] * 3.0
     gamete: dict[str, Any] = {"chromosomes": {}, "load": []}
+    if diagnostics is not None:
+        diagnostics["gamete_count"] = int(diagnostics.get("gamete_count", 0)) + 1
     for chrom in CHROMOSOMES:
         h1, h2 = genome["chromosomes"][chrom]
         n = len(h1["alleles"])
@@ -292,6 +295,12 @@ def make_gamete(
                 else:
                     item["dominance"] = min(1.0, max(0.0, item["dominance"] + rng.gauss(0.0, 0.12)))
             alleles.append(item)
+        if diagnostics is not None:
+            switch_count = sum(
+                left != right for left, right in zip(source_indices, source_indices[1:])
+            )
+            switch_counts = diagnostics.setdefault("realized_switch_counts_by_chromosome", {})
+            switch_counts[chrom] = int(switch_counts.get(chrom, 0)) + switch_count
         inversion_flags = []
         for index, source_index in enumerate(source_indices):
             inversion_flags.append(any(
@@ -338,9 +347,16 @@ def make_offspring(
     child_id: str, parent_a: Individual, parent_b: Individual, rng: random.Random,
     generation: int, deme: int, base_mutation_rate: float = 0.0008,
     mutagen_multiplier: float = 1.0, founder: str | None = None,
+    *, recombination_diagnostics: dict[str, Any] | None = None,
 ) -> Individual:
-    gamete_a = make_gamete(parent_a.genome, rng, base_mutation_rate, mutagen_multiplier)
-    gamete_b = make_gamete(parent_b.genome, rng, base_mutation_rate, mutagen_multiplier)
+    gamete_a = make_gamete(
+        parent_a.genome, rng, base_mutation_rate, mutagen_multiplier,
+        recombination_diagnostics,
+    )
+    gamete_b = make_gamete(
+        parent_b.genome, rng, base_mutation_rate, mutagen_multiplier,
+        recombination_diagnostics,
+    )
     lineage = founder or (parent_a.founder if parent_a.founder == parent_b.founder else "mixed")
     ancestry_a = parent_a.ancestry or _ancestry_from_founder(parent_a.founder)
     ancestry_b = parent_b.ancestry or _ancestry_from_founder(parent_b.founder)

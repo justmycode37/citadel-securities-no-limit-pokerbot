@@ -14,7 +14,7 @@ from evopoker.biology.genetics import (
 )
 from evopoker.biology.metrics import snapshot_metrics
 from evopoker.playground import (
-    CODE_VERSION, _apply_resume_config_defaults, _backfill_score_history_provenance,
+    CODE_VERSION, PREVIOUS_CODE_VERSION, _apply_resume_config_defaults, _backfill_score_history_provenance,
     _align_ranking_provenance, _continue_generations, _effective_fitness_settings,
     _duplicate_fossil_min_hands, _policy_code_version, _upgrade_individual_schema,
     evolve, resume_run,
@@ -59,6 +59,11 @@ class ResumeUpgradeTests(unittest.TestCase):
         self.assertEqual(settings["duplicate_selection_noise_fallback_sd_per_200_hands"], 23.0)
         self.assertEqual(settings["within_deme_fitness_weight"], 0.15)
         self.assertEqual(settings["duplicate_fitness_weight"], 0.85)
+        self.assertEqual(settings["pollen_discount"], 0.5)
+        neutral_settings = _effective_fitness_settings(
+            {"selection_enabled": False}, biology={"pollen_discount": 0.8},
+        )
+        self.assertEqual(neutral_settings["pollen_discount"], 0.0)
 
     def test_legacy_instance_fields_recover_birth_mode_and_kinship_from_lineage(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -215,11 +220,45 @@ class ResumeUpgradeTests(unittest.TestCase):
             self.assertEqual(metadata["seed"], 1882)
             self.assertEqual(upgraded["config"]["biology"]["load_homozygous_selection_cost"], 0.04)
             self.assertEqual(upgraded["config"]["biology"]["load_heterozygous_dominance"], 0.1)
+            self.assertEqual(upgraded["config"]["biology"]["pollen_discount"], 0.5)
             self.assertEqual(upgraded["config"]["ecology"]["duplicate_fitness_weight"], 0.85)
             self.assertEqual(upgraded["config"]["ecology"]["duplicate_panel_fossil_min_hands"], 1)
             self.assertEqual(metadata["effective_fitness_settings"]["load_homozygous_selection_cost"], 0.04)
+            self.assertEqual(metadata["effective_fitness_settings"]["pollen_discount"], 0.0)
             self.assertEqual(upgrade_rows[0]["config_defaults_applied"]["ecology.duplicate_fitness_weight"]["to"], 0.85)
             self.assertEqual(upgrade_rows[0]["effective_fitness_settings"]["duplicate_fitness_weight"], 0.85)
+            self.assertEqual(upgrade_rows[0]["config_defaults_applied"]["biology.pollen_discount"]["to"], 0.5)
+            self.assertEqual(upgrade_rows[0]["effective_fitness_settings"]["pollen_discount"], 0.0)
+
+    def test_interrupted_v9_upgrade_recovers_its_defaults_before_applying_v10(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = evolve(_config(root / "founders"), root / "run", play_table=fake_play_table)
+            metadata = json.loads((run / "run.json").read_text(encoding="utf-8"))
+            with (run / "checkpoint.pkl").open("rb") as stream:
+                checkpoint = pickle.load(stream)
+            v9_config = json.loads(json.dumps(metadata["config"]))
+            _apply_resume_config_defaults(v9_config, target_code_version=PREVIOUS_CODE_VERSION)
+            self.assertNotIn("pollen_discount", v9_config["biology"])
+            checkpoint["config"] = v9_config
+            checkpoint["code_version"] = PREVIOUS_CODE_VERSION
+            with (run / "checkpoint.pkl").open("wb") as stream:
+                pickle.dump(checkpoint, stream, protocol=pickle.HIGHEST_PROTOCOL)
+
+            resume_run(run, generations=0, workers=1, play_table=fake_play_table)
+
+            with (run / "checkpoint.pkl").open("rb") as stream:
+                upgraded = pickle.load(stream)
+            restored_metadata = json.loads((run / "run.json").read_text(encoding="utf-8"))
+            events = [json.loads(line) for line in (run / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+            upgrades = [event for event in events if event.get("event") == "code_upgrade"]
+            self.assertEqual(upgraded["code_version"], CODE_VERSION)
+            self.assertEqual(upgraded["config"]["biology"]["pollen_discount"], 0.5)
+            self.assertIs(upgraded["config"]["biology"]["selfing_fallback"], False)
+            self.assertEqual(restored_metadata["effective_fitness_settings"]["pollen_discount"], 0.0)
+            self.assertEqual(len(upgrades), 1)
+            self.assertEqual(upgrades[0]["from_version"], PREVIOUS_CODE_VERSION)
+            self.assertEqual(upgrades[0]["config_defaults_applied"]["biology.pollen_discount"]["to"], 0.5)
 
     def test_resume_recovers_if_config_migration_checkpoint_commit_precedes_run_json(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -274,6 +313,126 @@ class ResumeUpgradeTests(unittest.TestCase):
         self.assertEqual(config["ecology"]["within_deme_fitness_weight"], 0.15)
         self.assertEqual(config["ecology"]["baseline_zoo"][-1], "limp-punisher")
         self.assertEqual(changes["ecology.baseline_zoo"]["to"][-1], "limp-punisher")
+        self.assertEqual(config["biology"]["pollen_discount"], 0.5)
+        self.assertIs(config["biology"]["selfing_fallback"], False)
+
+    def test_v9_resume_adds_only_v10_defaults_and_recovers_without_rewriting_explicit_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seven_entry_zoo = [
+                "random-legal", "calling-station", "nit", "maniac", "tag", "lag", "pot-odds",
+            ]
+            config = _config(root / "founders")
+            config["biology"].update({
+                "load_homozygous_selection_cost": 0.04,
+                "load_heterozygous_dominance": 0.1,
+            })
+            config["ecology"].update({
+                "baseline_zoo": seven_entry_zoo,
+                "within_deme_fitness_weight": 0.35,
+                "duplicate_fitness_weight": 0.65,
+                "duplicate_panel_fossil_min_hands": 1,
+            })
+            run = evolve(config, root / "run", play_table=fake_play_table)
+            checkpoint_path = run / "checkpoint.pkl"
+            metadata_path = run / "run.json"
+            with checkpoint_path.open("rb") as stream:
+                checkpoint = pickle.load(stream)
+            v9_config = json.loads(json.dumps(checkpoint["config"]))
+            v9_config["biology"].pop("pollen_discount", None)
+            v9_config["biology"].pop("selfing_fallback", None)
+            checkpoint["config"] = v9_config
+            checkpoint["code_version"] = PREVIOUS_CODE_VERSION
+            with checkpoint_path.open("wb") as stream:
+                pickle.dump(checkpoint, stream, protocol=pickle.HIGHEST_PROTOCOL)
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            metadata["config"] = json.loads(json.dumps(v9_config))
+            metadata["effective_fitness_settings"].pop("pollen_discount", None)
+            metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+            with patch(
+                "evopoker.playground._write_json_atomic",
+                side_effect=OSError("interrupted v10 metadata replace"),
+            ):
+                with self.assertRaisesRegex(OSError, "interrupted v10 metadata replace"):
+                    resume_run(run, generations=0, workers=1, play_table=fake_play_table)
+
+            with checkpoint_path.open("rb") as stream:
+                partially_upgraded = pickle.load(stream)
+            self.assertEqual(partially_upgraded["code_version"], CODE_VERSION)
+            self.assertEqual(partially_upgraded["config_migration_from_version"], PREVIOUS_CODE_VERSION)
+            self.assertEqual(partially_upgraded["config"]["ecology"]["within_deme_fitness_weight"], 0.35)
+            self.assertEqual(partially_upgraded["config"]["ecology"]["duplicate_fitness_weight"], 0.65)
+            self.assertEqual(partially_upgraded["config"]["ecology"]["baseline_zoo"], seven_entry_zoo)
+            upgrade = next(
+                row for row in (json.loads(line) for line in (run / "events.jsonl").read_text().splitlines())
+                if row.get("event") == "code_upgrade"
+            )
+            self.assertEqual(set(upgrade["config_defaults_applied"]), {
+                "biology.pollen_discount", "biology.selfing_fallback",
+            })
+
+            resume_run(run, generations=0, workers=1, play_table=fake_play_table)
+
+            with checkpoint_path.open("rb") as stream:
+                upgraded = pickle.load(stream)
+            restored_metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            self.assertEqual(upgraded["config"]["biology"]["pollen_discount"], 0.5)
+            self.assertIs(upgraded["config"]["biology"]["selfing_fallback"], False)
+            self.assertEqual(upgraded["config"]["ecology"]["within_deme_fitness_weight"], 0.35)
+            self.assertEqual(upgraded["config"]["ecology"]["duplicate_fitness_weight"], 0.65)
+            self.assertEqual(upgraded["config"]["ecology"]["baseline_zoo"], seven_entry_zoo)
+            self.assertEqual(restored_metadata["config"]["ecology"]["baseline_zoo"], seven_entry_zoo)
+            event_rows = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
+            self.assertEqual(sum(row.get("event") == "code_upgrade" for row in event_rows), 1)
+
+    def test_pre_v9_resume_still_applies_v9_migration_then_v10_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seven_entry_zoo = [
+                "random-legal", "calling-station", "nit", "maniac", "tag", "lag", "pot-odds",
+            ]
+            config = _config(root / "founders")
+            config["ecology"].update({
+                "baseline_zoo": seven_entry_zoo,
+                "within_deme_fitness_weight": 0.35,
+                "duplicate_fitness_weight": 0.65,
+            })
+            run = evolve(config, root / "run", play_table=fake_play_table)
+            checkpoint_path = run / "checkpoint.pkl"
+            with checkpoint_path.open("rb") as stream:
+                checkpoint = pickle.load(stream)
+            checkpoint["code_version"] = "evopoker-v8-legacy"
+            checkpoint["config"]["biology"].pop("pollen_discount", None)
+            checkpoint["config"]["biology"].pop("selfing_fallback", None)
+            with checkpoint_path.open("wb") as stream:
+                pickle.dump(checkpoint, stream, protocol=pickle.HIGHEST_PROTOCOL)
+            metadata_path = run / "run.json"
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            metadata["config"] = json.loads(json.dumps(checkpoint["config"]))
+            metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+            resume_run(run, generations=0, workers=1, play_table=fake_play_table)
+
+            with checkpoint_path.open("rb") as stream:
+                upgraded = pickle.load(stream)
+            ecology = upgraded["config"]["ecology"]
+            biology = upgraded["config"]["biology"]
+            self.assertEqual(ecology["within_deme_fitness_weight"], 0.15)
+            self.assertEqual(ecology["duplicate_fitness_weight"], 0.85)
+            self.assertEqual(ecology["baseline_zoo"], seven_entry_zoo + ["limp-punisher"])
+            self.assertEqual(biology["load_homozygous_selection_cost"], 0.04)
+            self.assertEqual(biology["load_heterozygous_dominance"], 0.1)
+            self.assertEqual(biology["pollen_discount"], 0.5)
+            self.assertIs(biology["selfing_fallback"], False)
+            upgrades = [
+                row for row in (json.loads(line) for line in (run / "events.jsonl").read_text().splitlines())
+                if row.get("event") == "code_upgrade"
+            ]
+            self.assertEqual(len(upgrades), 1)
+            self.assertEqual(upgrades[0]["from_version"], "evopoker-v8-legacy")
+            self.assertIn("ecology.baseline_zoo", upgrades[0]["config_defaults_applied"])
+            self.assertIn("biology.pollen_discount", upgrades[0]["config_defaults_applied"])
 
     def test_duplicate_fossil_gate_has_consistent_default_and_custom_fallback(self):
         default_config = json.loads(

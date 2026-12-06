@@ -40,6 +40,8 @@
     "load_loci": 24,
     "load_homozygous_selection_cost": 0.04,
     "load_heterozygous_dominance": 0.1,
+    "pollen_discount": 0.5,
+    "selfing_fallback": false,
     "base_mutation_rate": 0.0008,
     "hybrid_incompatibility": 10.0
   },
