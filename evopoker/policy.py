@@ -165,7 +165,9 @@ def _postflop_pot_odds(obs: dict[str, Any]) -> float:
     pot = max(0.0, float(obs.get("pot", 0.0)))
     if call_amount <= 1e-12:
         return 0.0
-    if _postflop_call_is_terminal(obs):
+    hero_stack = max(0.0, float(obs.get("stack", call_amount)))
+    hero_is_all_in = hero_stack - call_amount <= 1e-12
+    if hero_is_all_in or _postflop_call_is_terminal(obs):
         eligible_pot = _postflop_eligible_pot_after_call(obs, call_amount)
         if eligible_pot is not None and eligible_pot > 1e-12:
             return min(1.0, call_amount / eligible_pot)
@@ -203,16 +205,39 @@ def _postflop_call_floor(pot_odds: float) -> float:
     return max(_POSTFLOP_CALL_EQUITY_FLOOR, odds * 0.5)
 
 
+def _other_player_owes_action(obs: dict[str, Any]) -> bool:
+    """Whether another live player still owes a response to the current bet."""
+    players = obs.get("players", ())
+    hero_id = obs.get("seat_id")
+    if not players or not any(player.get("id") == hero_id for player in players):
+        # Without a complete player view, do not assume a strict showdown price.
+        return True
+    current_bet = float(obs.get("current_bet", 0.0))
+    for player in players:
+        if player.get("id") == hero_id:
+            continue
+        if not player.get("in_hand", False) or player.get("all_in", False):
+            continue
+        if max(0.0, float(player.get("stack", 0.0))) <= 1e-12:
+            continue
+        contributed = float(player.get("round_contribution", 0.0))
+        if contributed + 1e-12 < current_bet:
+            return True
+    return False
+
+
 def _postflop_call_is_terminal(obs: dict[str, Any]) -> bool:
     """Whether calling leaves no chips available for future betting."""
     if obs.get("street") == "river":
-        return True
+        # River calls have no future streets, but the equity estimate includes
+        # every active opponent. Use the strict heads-up/showdown price only
+        # after nobody behind hero can still fold or call this wager.
+        return not _other_player_owes_action(obs)
 
     hero_stack = max(0.0, float(obs.get("stack", 0.0)))
     call_amount = _postflop_call_amount(obs)
     if hero_stack - call_amount <= 1e-12:
         return True
-
     players = obs.get("players", ())
     if not players:
         return False

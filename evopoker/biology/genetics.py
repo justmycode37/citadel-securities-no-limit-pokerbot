@@ -57,6 +57,9 @@ class Individual:
     hands_history: list[int] = field(default_factory=list)
     ancestry: dict[str, float] = field(default_factory=dict)
     birth_mode: str = "founder"
+    founder_genome_origin: str = "unspecified"
+    founder_template_id: str | None = None
+    founder_template_self_kinship: float | None = None
     pedigree_inbreeding: float = 0.0
     schema_version: int = INDIVIDUAL_SCHEMA_VERSION
     kinship: dict[str, dict[str, float]] = field(default_factory=dict, repr=False, compare=False)
@@ -105,6 +108,23 @@ def founder_genome(
             for _ in range(2)
         ]
     return {"chromosomes": chromosomes, "load": [[0, 0] for _ in range(load_loci)]}
+
+
+def homozygous_genome(genome: dict[str, Any]) -> bool:
+    """Return whether every allele pair is identical across the full genome."""
+    for homologs in genome.get("chromosomes", {}).values():
+        if len(homologs) != 2:
+            return False
+        first_alleles = homologs[0].get("alleles", [])
+        second_alleles = homologs[1].get("alleles", [])
+        if len(first_alleles) != len(second_alleles):
+            return False
+        if any(
+            float(left.get("value", 0.0)) != float(right.get("value", 0.0))
+            for left, right in zip(first_alleles, second_alleles)
+        ):
+            return False
+    return all(len(pair) == 2 and pair[0] == pair[1] for pair in genome.get("load", []))
 
 
 def _dominance_mean(a: dict[str, float], b: dict[str, float]) -> float:
@@ -324,11 +344,28 @@ def _recorded_parent_kinship(left: Individual, right: Individual) -> float:
         and left.parents[0] is not None
         and left.parents[0] == left.parents[1]
     ):
+        if "fresh_random_draw" in {
+            left.founder_genome_origin, right.founder_genome_origin,
+        }:
+            return 0.0
+        if (
+            left.founder_genome_origin == right.founder_genome_origin == "template_copy"
+            and left.founder_template_id
+            and left.founder_template_id == right.founder_template_id
+        ):
+            value = left.founder_template_self_kinship
+            if value is None:
+                value = 0.5 * (1.0 + left.pedigree_inbreeding)
+            return min(1.0, max(0.0, float(value)))
         # The same diploid source can produce selfed offspring and clones.
         # Their per-individual F fields imply different source self-kinship.
         def source_diagonal(individual: Individual) -> float:
             mode = individual.birth_mode
             if mode == "founder":
+                if individual.founder_genome_origin == "template_copy":
+                    value = individual.founder_template_self_kinship
+                    if value is not None:
+                        return min(1.0, max(0.0, float(value)))
                 return 0.0
             if mode == "selfed":
                 return float(individual.pedigree_inbreeding)
@@ -369,7 +406,14 @@ def clone_individual(
         birth_generation=generation, deme=deme, parents=(source.id, source.id),
         founder=source.founder, species=source.species,
         ancestry=dict(source.ancestry or _ancestry_from_founder(source.founder)),
-        birth_mode=birth_mode, pedigree_inbreeding=source.pedigree_inbreeding,
+        birth_mode=birth_mode,
+        founder_genome_origin=(
+            "template_copy" if source.founder_genome_origin in {"template", "template_copy"}
+            else source.founder_genome_origin
+        ),
+        founder_template_id=source.founder_template_id,
+        founder_template_self_kinship=source.founder_template_self_kinship,
+        pedigree_inbreeding=source.pedigree_inbreeding,
     )
     matrix = source.kinship if isinstance(source.kinship, dict) and source.kinship else None
     if matrix is not None:
@@ -400,7 +444,7 @@ def _parent_kinship(
 
 
 def initialize_kinship_matrix(individuals: list[Individual]) -> dict[str, dict[str, float]]:
-    """Initialize unrelated founders and attach one shared live-population matrix."""
+    """Initialize founder-template relationships and attach a shared matrix."""
     living = {individual.id: individual for individual in individuals}
     matrix: dict[str, dict[str, float]] = {
         identifier: {other_id: 0.0 for other_id in living}
@@ -409,6 +453,20 @@ def initialize_kinship_matrix(individuals: list[Individual]) -> dict[str, dict[s
     for identifier, individual in living.items():
         diagonal = 0.5 * (1.0 + min(1.0, max(0.0, float(individual.pedigree_inbreeding))))
         matrix[identifier][identifier] = diagonal
+    template_groups: dict[str, list[Individual]] = {}
+    for individual in living.values():
+        template_id = individual.founder_template_id
+        if template_id and individual.founder_genome_origin in {"template", "template_copy"}:
+            template_groups.setdefault(template_id, []).append(individual)
+    for group in template_groups.values():
+        for index, left in enumerate(group):
+            for right in group[index + 1:]:
+                left_kinship = left.founder_template_self_kinship
+                right_kinship = right.founder_template_self_kinship
+                raw_value = left_kinship if left_kinship is not None else right_kinship
+                value = min(1.0, max(0.5, float(raw_value if raw_value is not None else 0.5)))
+                matrix[left.id][right.id] = value
+                matrix[right.id][left.id] = value
     for individual in living.values():
         individual.kinship = matrix
         schema_version = individual.__dict__.get("schema_version")
@@ -420,31 +478,62 @@ def initialize_kinship_matrix(individuals: list[Individual]) -> dict[str, dict[s
 def attach_kinship_matrix(
     individuals: list[Individual], matrix: dict[str, dict[str, float]],
 ) -> None:
-    """Attach the checkpoint's shared matrix and add untracked individuals as unrelated."""
+    """Attach the shared matrix and register template copies from their anchor row."""
     for individual in individuals:
         if individual.id not in matrix:
-            _register_unrelated_kinship(individual, matrix)
+            template_id = individual.founder_template_id
+            if (
+                template_id and template_id in matrix
+                and individual.founder_genome_origin == "template_copy"
+            ):
+                template_row = matrix[template_id]
+                row = {other_id: float(value) for other_id, value in template_row.items()}
+                template_self_kinship = float(
+                    template_row.get(template_id, 0.5 * (1.0 + individual.pedigree_inbreeding))
+                )
+                row[individual.id] = template_self_kinship
+                for other_id, other_row in matrix.items():
+                    other_row[individual.id] = float(template_row.get(other_id, 0.0))
+                matrix[individual.id] = row
+            else:
+                _register_unrelated_kinship(individual, matrix)
         individual.kinship = matrix
         schema_version = individual.__dict__.get("schema_version")
         if schema_version is None or (isinstance(schema_version, int) and not isinstance(schema_version, bool) and schema_version == 1):
             individual.schema_version = INDIVIDUAL_SCHEMA_VERSION
+    template_groups: dict[str, list[Individual]] = {}
+    for individual in individuals:
+        template_id = individual.founder_template_id
+        if template_id and individual.founder_genome_origin in {"template", "template_copy"}:
+            template_groups.setdefault(template_id, []).append(individual)
+    for group in template_groups.values():
+        for index, left in enumerate(group):
+            for right in group[index + 1:]:
+                left_kinship = left.founder_template_self_kinship
+                right_kinship = right.founder_template_self_kinship
+                raw_value = left_kinship if left_kinship is not None else right_kinship
+                value = min(1.0, max(0.5, float(raw_value if raw_value is not None else 0.5)))
+                matrix[left.id][right.id] = value
+                matrix[right.id][left.id] = value
 
 
 def prune_kinship_matrix(
     individuals: list[Individual], matrix: dict[str, dict[str, float]],
+    preserve_ids: set[str] | None = None,
 ) -> dict[str, dict[str, float]]:
-    """Retain only living IDs while preserving the matrix for later births."""
+    """Retain living IDs and requested template anchors for later births."""
     living_ids = {individual.id for individual in individuals}
+    retained_ids = living_ids | set(preserve_ids or ())
     pruned = {
         identifier: {
             other: float(value)
             for other, value in row.items()
-            if other in living_ids
+            if other in retained_ids
         }
         for identifier, row in matrix.items()
-        if identifier in living_ids
+        if identifier in retained_ids
     }
-    for identifier in living_ids:
+    for identifier in retained_ids:
         pruned.setdefault(identifier, {})
         if identifier not in pruned[identifier]:
             pruned[identifier][identifier] = 0.5
@@ -508,8 +597,8 @@ def reconstruct_kinship_matrix(
     """Rebuild live kinship from recorded pedigree, assuming missing ancestry unrelated.
 
     The returned count reports live individuals whose pedigree could not be
-    fully recovered. Reconstruction is iterative and limits pedigree walks to
-    the most recent 128 generations, treating older ancestry as unrelated.
+    fully recovered. Reconstruction is iterative and replays the full lineage
+    available in the run, including founder-template copies.
     """
     records = dict(lineage_records)
     for individual in individuals:
@@ -524,6 +613,12 @@ def reconstruct_kinship_matrix(
             record["birth_mode"] = state["birth_mode"]
         if "pedigree_inbreeding" not in record and "pedigree_inbreeding" in state:
             record["pedigree_inbreeding"] = state["pedigree_inbreeding"]
+        for field_name in (
+            "founder_genome_origin", "founder_template_id",
+            "founder_template_self_kinship",
+        ):
+            if field_name not in record and field_name in state:
+                record[field_name] = state[field_name]
 
     def record_for(identifier: str) -> dict[str, Any] | None:
         item = records.get(identifier)
@@ -550,10 +645,27 @@ def reconstruct_kinship_matrix(
             return -1
 
     def copied_source(identifier: str) -> str | None:
-        if mode_for(identifier) not in {"clone", "immigrant"}:
-            return None
+        record = record_for(identifier)
         first, second = parents_for(identifier)
-        return first if first is not None and (second is None or second == first) else None
+        if first is None or (second is not None and second != first):
+            return None
+        is_template_copy = (
+            isinstance(record, dict)
+            and record.get("founder_genome_origin") == "template_copy"
+        )
+        if mode_for(identifier) in {"clone", "immigrant"} or is_template_copy:
+            return first
+        if mode_for(identifier) == "founder":
+            template = record_for(first)
+            if not isinstance(template, dict) or template.get("founder_genome_origin") != "template":
+                return None
+            fallback = str(template.get("founder", "")).startswith("random-fallback:")
+            # Generation-zero fallback founders were independently drawn from
+            # the fallback pool. Later founder-mode records with a single
+            # template parent are exact event clones.
+            if not fallback or birth_generation_for(identifier) > 0:
+                return first
+        return None
 
     def canonical(identifier: str) -> str:
         seen: set[str] = set()
@@ -567,7 +679,7 @@ def reconstruct_kinship_matrix(
         return current
 
     living_generations = [birth_generation_for(item.id) for item in individuals]
-    oldest_rebuilt_generation = max(0, max(living_generations, default=0) - 128)
+    oldest_rebuilt_generation = 0
 
     def is_root(identifier: str) -> bool:
         record = record_for(identifier)
@@ -687,8 +799,10 @@ def reconstruct_kinship_matrix(
         for identifier in live_ids
     }
     assumed_unrelated: set[str] = set()
+    # Share resolved ancestor-pair coefficients across all living pairs. Most
+    # pedigree dependencies repeat heavily among a finite deme's candidates.
+    memo: dict[tuple[str, str], tuple[float, bool]] = {}
     for index, left in enumerate(live_ids):
-        memo: dict[tuple[str, str], tuple[float, bool]] = {}
         for right in live_ids[index:]:
             value, missing_ancestry = relatedness(left, right, memo)
             matrix[left][right] = value

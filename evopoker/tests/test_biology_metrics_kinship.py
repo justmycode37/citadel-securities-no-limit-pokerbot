@@ -111,7 +111,7 @@ class KinshipMetricsTests(unittest.TestCase):
         self.assertAlmostEqual(matrix["fresh"]["source"], 0.0)
         self.assertEqual(assumed, 0)
 
-    def test_missing_shared_ancestry_is_counted_for_each_sibling_and_deep_pedigrees_are_iterative(self):
+    def test_missing_shared_ancestry_is_counted_for_siblings_and_full_deep_lineage_replays(self):
         rng = random.Random(775)
         siblings = [
             Individual(identifier, random_genome(rng, 0), birth_generation=1,
@@ -138,7 +138,7 @@ class KinshipMetricsTests(unittest.TestCase):
         )
         deep_matrix, deep_assumed = reconstruct_kinship_matrix([deep], records)
         self.assertGreater(deep_matrix[deep.id][deep.id], 0.99)
-        self.assertEqual(deep_assumed, 1)
+        self.assertEqual(deep_assumed, 0)
 
     def test_pruned_matrix_keeps_live_rows_for_later_births(self):
         rng = random.Random(776)
@@ -152,6 +152,54 @@ class KinshipMetricsTests(unittest.TestCase):
 
         self.assertEqual(set(matrix), {"child", "grandchild"})
         self.assertAlmostEqual(grandchild.pedigree_inbreeding, 0.75)
+
+    def test_template_anchor_preserves_descendant_kinship_after_copies_die(self):
+        rng = random.Random(778)
+        template = Individual(
+            "founder-template", random_genome(rng, load_loci=0), founder="neon",
+            founder_genome_origin="template", founder_template_id="founder-template",
+            founder_template_self_kinship=1.0, pedigree_inbreeding=1.0,
+        )
+        first = clone_individual(template, "copy-a", 0, 0, birth_mode="founder")
+        second = clone_individual(template, "copy-b", 0, 0, birth_mode="founder")
+        matrix = initialize_kinship_matrix([template, first, second])
+        child = make_offspring("child", first, second, rng, 1, 0, 0.0)
+
+        self.assertAlmostEqual(child.pedigree_inbreeding, 1.0)
+        matrix = prune_kinship_matrix([child], matrix, {template.id})
+        attach_kinship_matrix([template], matrix)
+        late_copy = clone_individual(template, "late-copy", 2, 0, birth_mode="immigrant")
+
+        self.assertEqual(set(matrix), {template.id, child.id, late_copy.id})
+        self.assertAlmostEqual(matrix[child.id][late_copy.id], 1.0)
+        self.assertAlmostEqual(matrix[late_copy.id][late_copy.id], 1.0)
+
+    def test_matrixless_founder_copy_fallback_uses_template_provenance(self):
+        rng = random.Random(779)
+        first = Individual(
+            "copy-a", random_genome(rng, 0), parents=("template", "template"),
+            birth_mode="founder", founder_genome_origin="template_copy",
+            founder_template_id="template", founder_template_self_kinship=1.0,
+        )
+        second = Individual(
+            "copy-b", random_genome(rng, 0), parents=("template", "template"),
+            birth_mode="founder", founder_genome_origin="template_copy",
+            founder_template_id="template", founder_template_self_kinship=1.0,
+        )
+        child = make_offspring("child", first, second, rng, 1, 0, 0.0)
+        self.assertAlmostEqual(child.pedigree_inbreeding, 1.0)
+
+        fresh = Individual(
+            "fresh", random_genome(rng, 0), parents=("fallback", "fallback"),
+            birth_mode="founder", founder_genome_origin="fresh_random_draw",
+        )
+        copied = Individual(
+            "fallback-copy", random_genome(rng, 0), parents=("fallback", "fallback"),
+            birth_mode="immigrant", founder_genome_origin="template_copy",
+            founder_template_id="fallback", founder_template_self_kinship=0.5,
+        )
+        mixed_child = make_offspring("mixed-child", fresh, copied, rng, 1, 0, 0.0)
+        self.assertAlmostEqual(mixed_child.pedigree_inbreeding, 0.0)
 
 
 if __name__ == "__main__":
