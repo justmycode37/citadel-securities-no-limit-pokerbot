@@ -232,7 +232,22 @@ class PokerPerformanceIdentityTests(unittest.TestCase):
             result = play_table(seats, 40, climate, int(seed))
             actual = {"net_bb": result.net_bb, "hands": result.hands, "stats": result.stats}
             with self.subTest(seed=seed):
-                self.assertEqual(expected, actual)
+                self._assert_close(expected, actual)
+
+    def _assert_close(self, expected, actual, path="result"):
+        # Decisions must match exactly; chip sums may differ in the last ulp across platforms/libm.
+        if isinstance(expected, dict):
+            self.assertEqual(set(expected), set(actual), path)
+            for key in expected:
+                self._assert_close(expected[key], actual[key], f"{path}.{key}")
+        elif isinstance(expected, list):
+            self.assertEqual(len(expected), len(actual), path)
+            for index, (left, right) in enumerate(zip(expected, actual)):
+                self._assert_close(left, right, f"{path}[{index}]")
+        elif isinstance(expected, float) or isinstance(actual, float):
+            self.assertAlmostEqual(expected, actual, delta=1e-9 * max(1.0, abs(expected)), msg=path)
+        else:
+            self.assertEqual(expected, actual, path)
 
 
 if __name__ == "__main__":
