@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "value_range": [0.0, 1.0],
+  "note": "Every gene is a real number in [0,1]. The phenotype code maps it to the real quantity described by at_0 and at_1 (linear unless noted). Chromosome order is the physical gene order used for linkage and crossover.",
+  "chromosomes": [
+    {
+      "name": "preflop",
+      "strategy": true,
+      "genes": [
+        {"name": "pf_open_early", "at_0": "open-raise only the top 3% of hands from early position", "at_1": "open-raise 60% of hands from early position"},
+        {"name": "pf_open_late", "at_0": "open-raise top 5% from cutoff/button", "at_1": "open-raise 100% from cutoff/button"},
+        {"name": "pf_open_sb", "at_0": "open-raise top 5% from small blind", "at_1": "open-raise 100% from small blind"},
+        {"name": "pf_bb_defend", "at_0": "big blind defends (calls) only top 5% vs one raise", "at_1": "big blind defends 90% vs one raise"},
+        {"name": "pf_call_vs_raise", "at_0": "flat-call a raise with almost nothing (top 2%)", "at_1": "flat-call a raise with 50% of hands"},
+        {"name": "pf_3bet_value", "at_0": "3-bet for value with top 1% only", "at_1": "3-bet for value with top 20%"},
+        {"name": "pf_3bet_bluff", "at_0": "never 3-bet bluff", "at_1": "3-bet bluff with 60% of hands just outside the calling range"},
+        {"name": "pf_4bet_jam", "at_0": "4-bet/jam only AA", "at_1": "4-bet/jam with top 15%"},
+        {"name": "pf_limp", "at_0": "never open-limp", "at_1": "open-limp instead of raising 80% of the time"},
+        {"name": "pf_open_size", "at_0": "open to 2.0bb", "at_1": "open to 5.0bb"},
+        {"name": "pf_3bet_size", "at_0": "3-bet to 2.5x the raise", "at_1": "3-bet to 5x the raise"},
+        {"name": "pf_short_jam", "at_0": "with <=15bb effective, jam only top 5%", "at_1": "with <=15bb effective, jam 70%"}
+      ]
+    },
+    {
+      "name": "postflop_value",
+      "strategy": true,
+      "genes": [
+        {"name": "post_value_threshold", "at_0": "value-bet with equity >= 0.40 vs estimated range", "at_1": "value-bet only with equity >= 0.90"},
+        {"name": "post_call_margin", "at_0": "call when equity >= pot odds - 0.15 (overcalls)", "at_1": "call only when equity >= pot odds + 0.25 (overfolds)"},
+        {"name": "post_raise_threshold", "at_0": "raise for value with equity >= 0.55", "at_1": "raise only with equity >= 0.95"},
+        {"name": "post_slowplay", "at_0": "never slowplay strong hands", "at_1": "slowplay (check/call) strong hands 70% of the time"},
+        {"name": "post_bet_size", "at_0": "default bet 25% pot", "at_1": "default bet 125% pot"},
+        {"name": "post_polar_size", "at_0": "strong/bluff (polar) bet 50% pot", "at_1": "polar bet 200% pot (overbet)"},
+        {"name": "post_commit_spr", "at_0": "commit stack only when SPR < 0.5", "at_1": "commit stack whenever SPR < 4 with a decent hand"},
+        {"name": "post_draw_respect", "at_0": "no implied-odds credit for draws (equity always counts runouts)", "at_1": "on flop/turn, up to 8 points of call credit only when effective chips remain behind after calling"}
+      ]
+    },
+    {
+      "name": "aggression",
+      "strategy": true,
+      "genes": [
+        {"name": "agg_cbet_flop", "at_0": "never continuation-bet the flop", "at_1": "c-bet flop 100% as preflop aggressor"},
+        {"name": "agg_barrel_turn", "at_0": "never barrel the turn without value", "at_1": "barrel turn 90% after flop c-bet"},
+        {"name": "agg_river_bluff", "at_0": "never bluff the river", "at_1": "bluff river with 60% of missed hands"},
+        {"name": "agg_semibluff", "at_0": "never semi-bluff draws", "at_1": "always bet/raise draws"},
+        {"name": "agg_check_raise", "at_0": "never check-raise", "at_1": "check-raise 40% when out of position facing a bet"},
+        {"name": "agg_float", "at_0": "never float (call to bluff later)", "at_1": "float 60% in position vs c-bets"},
+        {"name": "agg_donk", "at_0": "never lead into the preflop aggressor", "at_1": "donk-lead 50%"},
+        {"name": "agg_fold_to_pressure", "at_0": "stubborn: needs huge evidence to fold to raises", "at_1": "folds easily to raises and big bets"}
+      ]
+    },
+    {
+      "name": "adaptation",
+      "strategy": true,
+      "genes": [
+        {"name": "ada_model_weight", "at_0": "ignore opponents (static strategy)", "at_1": "fully adjust thresholds from observed opponent stats"},
+        {"name": "ada_vs_station", "at_0": "no adjustment vs loose callers", "at_1": "vs callers: stop bluffing, value-bet much thinner"},
+        {"name": "ada_vs_nit", "at_0": "no adjustment vs tight folders", "at_1": "vs folders: steal and bluff far more"},
+        {"name": "ada_vs_maniac", "at_0": "no adjustment vs hyper-aggressive", "at_1": "vs maniacs: call down lighter, trap more"},
+        {"name": "ada_position", "at_0": "position-blind", "at_1": "strongly tighter out of position, looser in position"},
+        {"name": "ada_stack_depth", "at_0": "same play at every stack depth", "at_1": "strongly adapt ranges/sizing to effective stack depth"},
+        {"name": "ada_tilt", "at_0": "emotionless", "at_1": "after a big loss becomes much looser/more aggressive for a while"},
+        {"name": "ada_mix_temperature", "at_0": "deterministic decisions", "at_1": "very noisy/mixed decisions (softmax temperature high)"}
+      ]
+    },
+    {
+      "name": "life_history",
+      "strategy": false,
+      "note": "Biological genes. They do not change poker play; they change how the organism reproduces and mutates. Founders may omit them (defaults then drawn uniformly at random).",
+      "genes": [
+        {"name": "lh_mutation_rate", "at_0": "per-locus mutation rate 0.2x the base rate", "at_1": "5x the base rate (log scale)"},
+        {"name": "lh_recombination", "at_0": "almost no crossover (tight linkage)", "at_1": "~3 crossovers per chromosome"},
+        {"name": "lh_choosiness", "at_0": "mates at random", "at_1": "strongly prefers fit mates (sexual selection)"},
+        {"name": "lh_assortative", "at_0": "prefers genetically different mates (disassortative)", "at_1": "prefers genetically similar mates (assortative)"},
+        {"name": "lh_fecundity", "at_0": "few offspring, long life (K-strategist)", "at_1": "many offspring, short life (r-strategist)"},
+        {"name": "lh_selfing", "at_0": "obligate outcrossing", "at_1": "50% of reproduction is selfing/asexual"}
+      ]
+    },
+    {
+      "name": "neutral",
+      "strategy": false,
+      "note": "No phenotypic effect at all. Used to measure pure genetic drift (heterozygosity decay, fixation, Ne). Founders must omit them; initialized randomly.",
+      "genes": [
+        {"name": "neutral_a"}, {"name": "neutral_b"}, {"name": "neutral_c"}, {"name": "neutral_d"},
+        {"name": "neutral_e"}, {"name": "neutral_f"}, {"name": "neutral_g"}, {"name": "neutral_h"}
+      ]
+    }
+  ]
+}

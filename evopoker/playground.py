@@ -1,0 +1,1667 @@
+"""Evolution loop, table seating, checkpointing, and deterministic resume."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import fcntl
+import math
+import multiprocessing
+import os
+import pickle
+import random
+import uuid
+import warnings
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from .biology.events import apply_events
+from .biology.genetics import (
+    INDIVIDUAL_SCHEMA_VERSION, LIFE_HISTORY_GENES, NEUTRAL_GENES, STRATEGY_GENES,
+    Individual, attach_kinship_matrix, clone_individual, founder_genome,
+    initialize_kinship_matrix, prune_kinship_matrix, random_genome,
+    reconstruct_kinship_matrix,
+)
+from .biology.metrics import snapshot_metrics
+from .biology.population import energy_fitness, migrate, reproduce_generation, shrunk_bb_per_100, shrunk_paired_bb_per_100
+from .biology.speciation import detect_species, is_allocated_species_id, next_species_identifier
+from .baselines import BASELINE_NAMES
+from .founders import load_founders
+
+
+CODE_VERSION = "evopoker-paired-kinship-v3-callfloor"
+
+
+@dataclass(frozen=True)
+class _Climate:
+    stack_bb: float = 100.0
+    ante_bb: float = 0.0
+    table_size: int = 6
+
+
+def _json_line(file_path: Path, record: dict[str, Any]) -> None:
+    with file_path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _fsync_directory(directory: Path) -> None:
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _write_json_atomic(path: Path, obj: Any) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8") as stream:
+        json.dump(obj, stream, indent=2, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(tmp, path)
+    _fsync_directory(path.parent)
+
+
+def _atomic_checkpoint(path: Path, checkpoint: dict[str, Any]) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("wb") as stream:
+        pickle.dump(checkpoint, stream, protocol=pickle.HIGHEST_PROTOCOL)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(tmp, path)
+    _fsync_directory(path.parent)
+
+
+def _offsets(run_dir: Path) -> dict[str, int]:
+    result = {}
+    for filename in ("metrics.jsonl", "events.jsonl", "lineage.jsonl", "fossils.jsonl"):
+        path = run_dir / filename
+        result[filename] = path.stat().st_size if path.exists() else 0
+    return result
+
+
+def _truncate_to_offsets(run_dir: Path, offsets: dict[str, int]) -> None:
+    for filename, size in offsets.items():
+        path = run_dir / filename
+        path.touch(exist_ok=True)
+        with path.open("r+b") as stream:
+            stream.truncate(size)
+
+
+def _lineage_record(ind: Individual) -> dict[str, Any]:
+    return {
+        "id": ind.id, "parents": list(ind.parents), "birth_generation": ind.birth_generation,
+        "deme": ind.deme, "species": ind.species, "founder": ind.founder,
+        "ancestry": dict(ind.ancestry), "birth_mode": ind.birth_mode,
+        "pedigree_inbreeding": ind.pedigree_inbreeding,
+    }
+
+
+def _read_lineage_records(run_dir: Path) -> dict[str, dict[str, Any]]:
+    path = run_dir / "lineage.jsonl"
+    records: dict[str, dict[str, Any]] = {}
+    if not path.is_file():
+        return records
+    try:
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(record, dict) and isinstance(record.get("id"), str):
+                    records[record["id"]] = record
+    except (OSError, UnicodeDecodeError):
+        return records
+    return records
+
+
+def _recoverable_metadata_seed(path: Path) -> int | None:
+    """Read a seed even when other run.json fields are invalid."""
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    seed = value.get("seed") if isinstance(value, dict) else None
+    return seed if isinstance(seed, int) and not isinstance(seed, bool) else None
+
+
+def _recoverable_metadata_run_id(path: Path) -> str | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    run_id = value.get("run_id") if isinstance(value, dict) else None
+    return run_id if isinstance(run_id, str) and run_id else None
+
+
+def _upgrade_individual_schema(checkpoint: dict[str, Any], run_dir: Path) -> None:
+    """Backfill instance fields hidden by dataclass class-level defaults."""
+    population = checkpoint.get("population", [])
+    founder_pool = checkpoint.get("founder_pool", [])
+    if not isinstance(population, list) or not isinstance(founder_pool, list):
+        return
+    individuals = [item for deme in population if isinstance(deme, list) for item in deme]
+    individuals.extend(founder_pool)
+    lineage = _read_lineage_records(run_dir)
+    valid_birth_modes = {"founder", "sexual", "selfed", "clone", "immigrant"}
+    for individual in individuals:
+        state = getattr(individual, "__dict__", None)
+        if not isinstance(state, dict):
+            continue
+        record = lineage.get(str(state.get("id", getattr(individual, "id", ""))), {})
+        if "hands_history" not in state:
+            individual.hands_history = []
+        if "ancestry" not in state:
+            individual.ancestry = dict(record.get("ancestry", {})) if isinstance(record.get("ancestry", {}), dict) else {}
+        if "birth_mode" not in state:
+            recovered_mode = record.get("birth_mode")
+            individual.birth_mode = recovered_mode if recovered_mode in valid_birth_modes else "unknown"
+        if "pedigree_inbreeding" not in state:
+            raw_inbreeding = record.get("pedigree_inbreeding", 0.0)
+            try:
+                individual.pedigree_inbreeding = min(1.0, max(0.0, float(raw_inbreeding)))
+            except (TypeError, ValueError):
+                individual.pedigree_inbreeding = 0.0
+        schema_version = state.get("schema_version")
+        if schema_version is None or (isinstance(schema_version, int) and not isinstance(schema_version, bool) and schema_version == 1):
+            individual.schema_version = INDIVIDUAL_SCHEMA_VERSION
+
+    living = [item for deme in population if isinstance(deme, list) for item in deme]
+    matrix = checkpoint.get("kinship")
+    living_ids = {item.id for item in living}
+    matrix_is_usable = (
+        isinstance(matrix, dict)
+        and all(isinstance(matrix.get(identifier), dict) for identifier in living_ids)
+        and all(
+            isinstance(matrix[identifier].get(other), (int, float))
+            for identifier in living_ids for other in living_ids
+        )
+    )
+    if matrix_is_usable:
+        attach_kinship_matrix(living, matrix)
+        checkpoint["kinship"] = prune_kinship_matrix(living, matrix)
+        checkpoint.setdefault("legacy_kinship_assumed_unrelated_count", 0)
+    else:
+        reconstructed, assumed_unrelated = reconstruct_kinship_matrix(living, lineage)
+        checkpoint["kinship"] = reconstructed
+        checkpoint["legacy_kinship_assumed_unrelated_count"] = assumed_unrelated
+    # Founder-pool templates are not living members of the matrix. Their own
+    # default rows must never be mistaken for the shared live-population map.
+    for individual in founder_pool:
+        schema_version = individual.__dict__.get("schema_version")
+        if schema_version is None or (isinstance(schema_version, int) and not isinstance(schema_version, bool) and schema_version == 1):
+            individual.schema_version = INDIVIDUAL_SCHEMA_VERSION
+        if "kinship" not in individual.__dict__:
+            individual.kinship = {}
+
+
+def _min_mating_success(speciation: dict[str, Any]) -> float:
+    """Read the current threshold or convert the legacy isolation measure."""
+    if "min_mating_success" in speciation:
+        return float(speciation["min_mating_success"])
+    if "isolation_threshold" in speciation:
+        return 1.0 - float(speciation["isolation_threshold"])
+    return 0.28
+
+
+class _RunLock:
+    """Advisory single-writer lock held for the complete run operation."""
+
+    def __init__(self, run_dir: Path) -> None:
+        self.path = run_dir / "run.lock"
+        self.pid = os.getpid()
+        self.descriptor: int | None = None
+
+    def __enter__(self) -> "_RunLock":
+        descriptor = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            try:
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                lock_info = os.read(descriptor, 64).decode("ascii", errors="replace").strip()
+            finally:
+                os.close(descriptor)
+            detail = f" (PID {lock_info})" if lock_info.isdigit() else ""
+            raise RuntimeError(f"Run directory is locked by another writer{detail}: {self.path.parent}") from exc
+        except BaseException:
+            os.close(descriptor)
+            raise
+        try:
+            os.ftruncate(descriptor, 0)
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            os.write(descriptor, f"{self.pid}\n".encode("ascii"))
+            os.fsync(descriptor)
+        except BaseException:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            finally:
+                os.close(descriptor)
+            raise
+        self.descriptor = descriptor
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        if self.descriptor is not None:
+            try:
+                fcntl.flock(self.descriptor, fcntl.LOCK_UN)
+            finally:
+                os.close(self.descriptor)
+                self.descriptor = None
+
+
+def _build_founder_pool(config: dict[str, Any], rng: random.Random, load_loci: int) -> tuple[list[Individual], list[str]]:
+    founder_cfg = config.get("founders", {})
+    records, notices = load_founders(founder_cfg.get("directory"))
+    pool: list[Individual] = []
+    author_alias = {"neon": "neon", "sol": "sol", "opus": "opus"}
+    for idx, record in enumerate(records):
+        source_file = str(record.get("source_file", "")).removesuffix(".json")
+        tag = source_file or str(record.get("author_model", "unknown"))
+        author = next((name for name in ("neon", "sol", "opus") if name in tag.lower()), "random")
+        genome = founder_genome(record["genes"], rng, record.get("life_history"), load_loci)
+        pool.append(Individual(
+            id=f"founder-{tag}-{idx:03d}", genome=genome, age=1, birth_generation=0,
+            founder=tag, species="founder",
+            ancestry={name: float(name == author) for name in ("neon", "sol", "opus", "random")},
+        ))
+    requested_authors: set[str] = set()
+    for deme in config.get("demes", []):
+        requested_authors.update(deme.get("founder_authors", []))
+    if not pool:
+        for author in sorted(requested_authors or {"random"}):
+            pool.append(Individual(
+                id=f"founder-random-{author}", genome=random_genome(rng, load_loci),
+                age=1, birth_generation=0, founder=f"random-fallback:{author}", species="founder",
+                ancestry={"neon": 0.0, "sol": 0.0, "opus": 0.0, "random": 1.0},
+            ))
+    else:
+        # Keep a random-genome lineage available for any author with missing source data.
+        present = {x.founder for x in pool}
+        for author in sorted(requested_authors - {"mixed"}):
+            if author not in present and author_alias.get(author, author) not in present:
+                notices.append(f"No founder record for {author}; a random genome will seed that lineage.")
+                warnings.warn(notices[-1], RuntimeWarning, stacklevel=2)
+                pool.append(Individual(
+                    id=f"founder-random-{author}", genome=random_genome(rng, load_loci),
+                    age=1, birth_generation=0, founder=f"random-fallback:{author}", species="founder",
+                    ancestry={"neon": 0.0, "sol": 0.0, "opus": 0.0, "random": 1.0},
+                ))
+    return pool, notices
+
+
+_EXECUTOR: tuple[int, ProcessPoolExecutor] | None = None
+
+
+def _shared_executor(workers: int) -> ProcessPoolExecutor:
+    """One long-lived worker pool per process, so workers pay import and table
+    warm-up costs once per run instead of once per generation."""
+    global _EXECUTOR
+    workers = min(2, max(1, workers))
+    if _EXECUTOR is None or _EXECUTOR[0] != workers:
+        if _EXECUTOR is not None:
+            _EXECUTOR[1].shutdown(wait=True, cancel_futures=True)
+        context = multiprocessing.get_context("spawn")
+        _EXECUTOR = (workers, ProcessPoolExecutor(max_workers=workers, mp_context=context))
+    return _EXECUTOR[1]
+
+
+def _shutdown_executor() -> None:
+    global _EXECUTOR
+    if _EXECUTOR is not None:
+        _, executor = _EXECUTOR
+        _EXECUTOR = None
+        executor.shutdown(wait=True, cancel_futures=True)
+
+
+def _seed_population(
+    config: dict[str, Any], rng: random.Random, next_id: int = 0,
+    species_label_counter: list[int] | None = None,
+) -> tuple[list[list[Individual]], list[int], int, list[dict[str, Any]], list[Individual]]:
+    population_cfg = config.get("population", {})
+    n_demes = int(population_cfg.get("demes", len(config.get("demes", [])) or 4))
+    default_k = int(population_cfg.get("capacity", 48))
+    deme_specs = [dict(spec) for spec in config.get("demes", [])]
+    while len(deme_specs) < n_demes:
+        deme_specs.append({"name": f"deme-{len(deme_specs)}", "founder_authors": []})
+    capacities = [int(deme_specs[i].get("capacity", default_k)) for i in range(n_demes)]
+    load_loci = int(config.get("biology", {}).get("load_loci", 24))
+    founder_pool, _ = _build_founder_pool(config, rng, load_loci)
+    population: list[list[Individual]] = []
+    roots = []
+    for template in founder_pool:
+        roots.append(_lineage_record(template))
+    for deme_index, capacity in enumerate(capacities):
+        spec = deme_specs[deme_index] if deme_index < len(deme_specs) else {}
+        authors = set(spec.get("founder_authors", []))
+        candidates = [x for x in founder_pool if x.founder and (x.founder in authors or x.founder.removeprefix("random-fallback:") in authors)]
+        if not candidates and "mixed" in authors:
+            candidates = founder_pool
+        if not candidates:
+            candidates = founder_pool
+        deme: list[Individual] = []
+        for _ in range(capacity):
+            source = rng.choice(candidates) if candidates else None
+            if source and not (source.founder or "").startswith("random-fallback:"):
+                individual = clone_individual(source, f"i{next_id:09d}", 0, deme_index, birth_mode="founder")
+                individual.age = rng.randint(1, 3)
+                individual.founder = source.founder
+            elif source:
+                individual = Individual(
+                    f"i{next_id:09d}", random_genome(rng, load_loci), age=rng.randint(1, 3),
+                    birth_generation=0, deme=deme_index, parents=(source.id, source.id),
+                    founder=source.founder,
+                    ancestry={"neon": 0.0, "sol": 0.0, "opus": 0.0, "random": 1.0},
+                )
+            else:
+                individual = Individual(f"i{next_id:09d}", random_genome(rng, load_loci), age=1, birth_generation=0, deme=deme_index, founder="random", ancestry={"neon": 0.0, "sol": 0.0, "opus": 0.0, "random": 1.0})
+            next_id += 1
+            deme.append(individual)
+        population.append(deme)
+    label_counter = species_label_counter if species_label_counter is not None else [0]
+    ecology = config.get("ecology", {})
+    speciation = config.get("speciation", {})
+    detect_species(
+        [x for deme in population for x in deme],
+        float(speciation.get("genetic_threshold", 0.20)),
+        hybrid_strength=float(config.get("biology", {}).get("hybrid_incompatibility", 10.0)),
+        generation=0,
+        min_mating_success=_min_mating_success(speciation),
+        mating_attempts=int(ecology.get("mating_attempts", 3)),
+        selection_enabled=bool(ecology.get("selection_enabled", True)),
+        label_factory=lambda: _next_species_identifier(label_counter),
+    )
+    roots.extend(_lineage_record(x) for deme in population for x in deme)
+    return population, capacities, next_id, roots, founder_pool
+
+
+def _make_table_groups(
+    demes: list[list[Individual]], table_size: int, rng: random.Random,
+    visitor_rate: float, baseline_fraction: float, baseline_names: list[str],
+) -> list[tuple[int | None, list[Individual | dict[str, Any]]]]:
+    groups: list[tuple[int | None, list[Individual | dict[str, Any]]]] = []
+    singletons: list[Individual] = []
+    for deme_index, deme in enumerate(demes):
+        shuffled = list(deme)
+        rng.shuffle(shuffled)
+        while shuffled:
+            use_baseline = bool(baseline_names) and rng.random() < baseline_fraction and table_size >= 2
+            genome_slots = table_size - int(use_baseline)
+            group = shuffled[:genome_slots]
+            del shuffled[:genome_slots]
+            if use_baseline and group:
+                group.append({"kind": "baseline", "id": f"baseline-{rng.getrandbits(32):08x}", "name": rng.choice(baseline_names)})  # type: ignore[arg-type]
+            if sum(isinstance(x, Individual) for x in group) >= 2 or (len(group) >= 2 and any(isinstance(x, dict) for x in group)):
+                groups.append((deme_index, group))
+            else:
+                singletons.extend(x for x in group if isinstance(x, Individual))
+    rng.shuffle(singletons)
+    for start in range(0, len(singletons), table_size):
+        group = singletons[start:start + table_size]
+        if len(group) >= 2:
+            groups.append((None, group))
+        elif group and baseline_names and table_size >= 2 and baseline_fraction > 0 and rng.random() < baseline_fraction:
+            groups.append((group[0].deme, [group[0], {"kind": "baseline", "id": f"baseline-{rng.getrandbits(32):08x}", "name": rng.choice(baseline_names)}]))
+    # Trade one seat between selected tables to model visitors without seating any
+    # organism twice or changing the number of participants.
+    if len(groups) > 1:
+        for idx in range(len(groups)):
+            if rng.random() < visitor_rate:
+                other = rng.randrange(len(groups) - 1)
+                if other >= idx:
+                    other += 1
+                genome_a = [i for i, x in enumerate(groups[idx][1]) if isinstance(x, Individual)]
+                genome_b = [i for i, x in enumerate(groups[other][1]) if isinstance(x, Individual)]
+                if genome_a and genome_b:
+                    a, b = genome_a[-1], genome_b[-1]
+                    groups[idx][1][a], groups[other][1][b] = groups[other][1][b], groups[idx][1][a]
+    return groups
+
+
+def _run_table_call(args: tuple[Any, list[dict[str, Any]], int, Any, int]) -> Any:
+    function, seats, hands, climate, seed = args
+    return function(seats, hands, climate, seed)
+
+
+def _seat_spec(ind: Individual) -> dict[str, Any]:
+    expressed = ind.phenotype()
+    return {
+        "kind": "genome", "id": ind.id,
+        "phenotype": {gene: expressed[gene] for gene in STRATEGY_GENES},
+        "load_noise": ind.load_noise(),
+    }
+
+
+def _paired_seed(run_seed: int, generation: int, deme: int, rotation: int) -> int:
+    payload = f"evopoker-paired-duplicate-v1:{run_seed}:{generation}:{deme}:{rotation}".encode()
+    return int.from_bytes(hashlib.sha256(payload).digest()[:8], "big")
+
+
+def _read_training_fossils(path: Path | None, generation: int, min_age: int) -> list[dict[str, Any]]:
+    if path is None or not path.is_file():
+        return []
+    eligible = []
+    try:
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                fossil_generation = row.get("generation")
+                phenotype = row.get("phenotype")
+                fossil_id = row.get("id")
+                if (
+                    not isinstance(fossil_generation, int)
+                    or generation - fossil_generation < min_age
+                    or not isinstance(phenotype, dict)
+                    or not isinstance(fossil_id, str)
+                ):
+                    continue
+                eligible.append({
+                    "kind": "genome",
+                    "id": f"training-fossil-{fossil_id}-g{fossil_generation}",
+                    "phenotype": {gene: float(phenotype[gene]) for gene in STRATEGY_GENES if gene in phenotype},
+                    "load_noise": max(0.0, min(1.0, float(row.get("load_noise", 0.0)))),
+                    "source_id": fossil_id,
+                    "source_generation": fossil_generation,
+                })
+    except OSError:
+        return []
+    return eligible
+
+
+def _refresh_training_panel(
+    checkpoint_state: dict[str, Any], ecology: dict[str, Any], generation: int,
+    founder_pool: list[Individual] | None, fossils_path: Path | None, run_seed: int,
+) -> dict[str, Any]:
+    existing = checkpoint_state.get("training_panel")
+    refresh_every = max(1, int(ecology.get("duplicate_panel_refresh_generations", 25)))
+    last_refresh = existing.get("last_refresh_generation") if isinstance(existing, dict) else None
+    if (
+        isinstance(existing, dict)
+        and isinstance(existing.get("seats"), list)
+        and isinstance(last_refresh, int)
+        and generation - last_refresh < refresh_every
+    ):
+        return existing
+
+    panel = [
+        {"kind": "baseline", "id": f"training-baseline-{name}", "name": name}
+        for name in dict.fromkeys((*BASELINE_NAMES, *ecology.get("baseline_zoo", [])))
+    ]
+    for founder in founder_pool or []:
+        if not founder.founder or founder.founder.startswith("random-fallback:"):
+            continue
+        seat = _seat_spec(founder)
+        seat["id"] = f"training-founder-{founder.id}"
+        panel.append(seat)
+
+    min_fossil_age = max(0, int(ecology.get("duplicate_panel_fossil_min_age", 25)))
+    fossil_limit = max(0, int(ecology.get("duplicate_panel_fossil_count", 12)))
+    eligible = _read_training_fossils(fossils_path, generation, min_fossil_age)
+    if fossil_limit and eligible:
+        sample_seed_payload = f"evopoker-panel-sample-v1:{run_seed}:{generation}".encode()
+        sample_seed = int.from_bytes(hashlib.sha256(sample_seed_payload).digest()[:8], "big")
+        sample_rng = random.Random(sample_seed)
+        selected = sample_rng.sample(eligible, min(fossil_limit, len(eligible)))
+        panel.extend({key: value for key, value in item.items() if not key.startswith("source_")} for item in selected)
+
+    refreshed = {
+        "version": 1,
+        "last_refresh_generation": generation,
+        "seats": panel,
+        "baseline_count": len(BASELINE_NAMES),
+        "founder_count": sum(1 for seat in panel if seat["id"].startswith("training-founder-")),
+        "fossil_count": sum(1 for seat in panel if seat["id"].startswith("training-fossil-")),
+    }
+    checkpoint_state["training_panel"] = refreshed
+    return refreshed
+
+
+def _paired_noise_sd_by_deme(
+    blocks_by_deme: list[list[tuple[str, int, float, int]]], floor: float,
+) -> list[float]:
+    estimates = []
+    for rows in blocks_by_deme:
+        if not rows:
+            estimates.append(floor)
+            continue
+        person_totals: dict[str, tuple[float, int]] = {}
+        rotation_totals: dict[int, tuple[float, int]] = {}
+        total_bb = 0.0
+        total_hands = 0
+        for person, rotation, bb, hands in rows:
+            person_bb, person_hands = person_totals.get(person, (0.0, 0))
+            person_totals[person] = person_bb + bb, person_hands + hands
+            rotation_bb, rotation_hands = rotation_totals.get(rotation, (0.0, 0))
+            rotation_totals[rotation] = rotation_bb + bb, rotation_hands + hands
+            total_bb += bb
+            total_hands += hands
+        person_means = {
+            person: 100.0 * bb / hands for person, (bb, hands) in person_totals.items() if hands > 0
+        }
+        rotation_means = {
+            rotation: 100.0 * bb / hands for rotation, (bb, hands) in rotation_totals.items() if hands > 0
+        }
+        overall_mean = 100.0 * total_bb / total_hands if total_hands else 0.0
+        residual_sum = 0.0
+        for person, rotation, bb, hands in rows:
+            if hands <= 0:
+                continue
+            rate = 100.0 * bb / hands
+            residual = rate - person_means[person] - rotation_means[rotation] + overall_mean
+            residual_sum += residual ** 2 * hands / 200.0
+        degrees_of_freedom = max(
+            1, len(rows) - len(person_means) - len(rotation_means) + 1,
+        )
+        estimates.append(max(floor, math.sqrt(max(0.0, residual_sum / degrees_of_freedom))))
+    return estimates
+
+
+def _mean_sd(values: list[float]) -> tuple[float, float]:
+    if not values:
+        return 0.0, 0.0
+    mean = sum(values) / len(values)
+    variance = sum((value - mean) ** 2 for value in values) / len(values)
+    return mean, math.sqrt(max(0.0, variance))
+
+
+def play_season(
+    demes: list[list[Individual]], climate_values: dict[str, Any], ecology: dict[str, Any],
+    rng: random.Random, play_table: Callable[..., Any] | None = None, workers: int = 1,
+    *, generation: int = 0, founder_pool: list[Individual] | None = None,
+    fossils_path: Path | None = None, run_seed: int = 0,
+    checkpoint_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    table_size = int(climate_values["table_size"])
+    base_names = list(ecology.get("baseline_zoo", []))
+    adult_demes = [[individual for individual in deme if individual.age >= 1] for deme in demes]
+    tables_per_individual = max(1, int(ecology.get("tables_per_individual_per_season", 3)))
+    base_hands_per_table = max(0, int(ecology.get("hands_per_table", 100)))
+    paired_enabled = checkpoint_state is not None and bool(ecology.get("selection_enabled", True))
+    panel_state = None
+    panel_seats: list[dict[str, Any]] = []
+    if paired_enabled:
+        panel_state = _refresh_training_panel(
+            checkpoint_state, ecology, generation, founder_pool, fossils_path, run_seed,
+        )
+        panel_seats = list(panel_state.get("seats", []))
+    duplicate_share = max(0.0, min(1.0, float(ecology.get("duplicate_hand_fraction", 0.5)))) if paired_enabled else 0.0
+    normal_hands = int(round(base_hands_per_table * (1.0 - duplicate_share)))
+    if base_hands_per_table > 0 and duplicate_share < 1.0:
+        normal_hands = max(1, normal_hands)
+    groups: list[tuple[int | None, list[Individual | dict[str, Any]]]] = []
+    if normal_hands > 0:
+        for _ in range(tables_per_individual):
+            groups.extend(_make_table_groups(
+                adult_demes, table_size, rng,
+                float(ecology.get("cross_deme_visitor_rate", 0.04)),
+                float(ecology.get("baseline_table_fraction", 0.0)), base_names,
+            ))
+    for individual in (x for deme in demes for x in deme):
+        individual.energy = 0.0
+    calls = []
+    participants = []
+    table_homes: list[int | None] = []
+    hands_played: dict[str, int] = {}
+    exposure_net = {"home_deme": 0.0, "visitor": 0.0, "cross_deme_table": 0.0}
+    exposure_hands = {key: 0 for key in exposure_net}
+    exposure_participation = {key: 0 for key in exposure_net}
+    exposure_individuals: dict[str, set[str]] = {key: set() for key in exposure_net}
+    home_table_net_by_deme = [0.0 for _ in demes]
+    visitor_net_by_home_deme = [0.0 for _ in demes]
+    visitor_net_by_host_deme = [0.0 for _ in demes]
+    net_by_home_deme = [0.0 for _ in demes]
+    baseline_net_bb = 0.0
+    baseline_seats = 0
+    baseline_hands = 0
+    table_call = None
+    climate: Any = None
+    if groups:
+        if play_table is None:
+            from .arena import Climate, play_table as actual_play_table  # lazy by contract
+            table_call = actual_play_table
+            climate: Any = Climate(**climate_values)
+        else:
+            table_call = play_table
+            climate = _Climate(**climate_values)
+        for table_home, group in groups:
+            seats: list[dict[str, Any]] = []
+            living: list[Individual | None] = []
+            for item in group:
+                if isinstance(item, Individual):
+                    seats.append(_seat_spec(item))
+                    living.append(item)
+                else:
+                    seats.append(item)
+                    living.append(None)
+            if len(seats) < 2:
+                continue
+            calls.append((table_call, seats, normal_hands, climate, rng.getrandbits(64)))
+            participants.append(living)
+            table_homes.append(table_home)
+    if calls:
+        if workers > 1 and len(calls) > 1:
+            executor = _shared_executor(workers)
+            chunk = max(1, len(calls) // (workers * 4))
+            results = list(executor.map(_run_table_call, calls, chunksize=chunk))
+        else:
+            results = [_run_table_call(call) for call in calls]
+        for call, living, table_home, result in zip(calls, participants, table_homes, results):
+            net = result.net_bb if hasattr(result, "net_bb") else result["net_bb"]
+            if len(net) != len(living):
+                raise ValueError(f"play_table returned {len(net)} net_bb values for {len(living)} seats")
+            for seat, individual, energy in zip(call[1], living, net):
+                if individual is not None:
+                    individual.energy += float(energy)
+                    hands_played[individual.id] = hands_played.get(individual.id, 0) + normal_hands
+                    home_deme = int(individual.deme)
+                    if table_home is None:
+                        exposure = "cross_deme_table"
+                    elif home_deme == table_home:
+                        exposure = "home_deme"
+                        home_table_net_by_deme[home_deme] += float(energy)
+                    else:
+                        exposure = "visitor"
+                        visitor_net_by_home_deme[home_deme] += float(energy)
+                        visitor_net_by_host_deme[int(table_home)] += float(energy)
+                    exposure_net[exposure] += float(energy)
+                    exposure_hands[exposure] += normal_hands
+                    exposure_participation[exposure] += 1
+                    exposure_individuals[exposure].add(individual.id)
+                    net_by_home_deme[home_deme] += float(energy)
+                elif seat.get("kind") == "baseline":
+                    baseline_net_bb += float(energy)
+                    baseline_seats += 1
+                    baseline_hands += normal_hands
+
+    duplicate_calls: list[tuple[tuple[Any, list[dict[str, Any]], int, Any, int], Individual, int, int, int]] = []
+    duplicate_blocks_by_deme: list[list[tuple[str, int, float, int]]] = [[] for _ in demes]
+    duplicate_net_by_individual: dict[str, float] = {}
+    duplicate_hands_by_individual: dict[str, int] = {}
+    if (
+        paired_enabled and duplicate_share > 0.0 and panel_seats
+        and table_size >= 2 and base_hands_per_table > 0
+    ):
+        if table_call is None:
+            if play_table is None:
+                from .arena import Climate, play_table as actual_play_table
+                table_call = actual_play_table
+                climate = Climate(**climate_values)
+            else:
+                table_call = play_table
+                climate = _Climate(**climate_values)
+        required_opponents = table_size - 1
+        duplicate_hands_total = max(
+            table_size,
+            int(round(base_hands_per_table * tables_per_individual * duplicate_share)),
+        )
+        hands_by_rotation = [
+            duplicate_hands_total // table_size + int(rotation < duplicate_hands_total % table_size)
+            for rotation in range(table_size)
+        ]
+        for deme_index, adults in enumerate(adult_demes):
+            for candidate in adults:
+                for rotation, rotation_hands in enumerate(hands_by_rotation):
+                    offset = (deme_index * required_opponents + rotation * required_opponents) % len(panel_seats)
+                    opponents = []
+                    for index in range(required_opponents):
+                        opponent = dict(panel_seats[(offset + index) % len(panel_seats)])
+                        opponent["id"] = f"{opponent.get('id', 'panel')}-d{deme_index}-r{rotation}-o{index}"
+                        opponents.append(opponent)
+                    candidate_seat = _seat_spec(candidate)
+                    candidate_seat["paired_source_id"] = candidate.id
+                    candidate_seat["id"] = f"training-candidate-d{deme_index}-r{rotation}"
+                    seats = opponents[:rotation] + [candidate_seat] + opponents[rotation:]
+                    call = (
+                        table_call, seats, rotation_hands, climate,
+                        _paired_seed(run_seed, generation, deme_index, rotation),
+                    )
+                    duplicate_calls.append((call, candidate, deme_index, rotation, rotation_hands))
+
+    if duplicate_calls:
+        duplicate_table_calls = [item[0] for item in duplicate_calls]
+        if workers > 1 and len(duplicate_table_calls) > 1:
+            executor = _shared_executor(workers)
+            chunk = max(1, len(duplicate_table_calls) // (workers * 4))
+            duplicate_results = list(executor.map(_run_table_call, duplicate_table_calls, chunksize=chunk))
+        else:
+            duplicate_results = [_run_table_call(call) for call in duplicate_table_calls]
+        for (_, candidate, deme_index, rotation, hands), result in zip(duplicate_calls, duplicate_results):
+            net = result.net_bb if hasattr(result, "net_bb") else result["net_bb"]
+            if len(net) != table_size:
+                raise ValueError(f"play_table returned {len(net)} net_bb values for {table_size} duplicate seats")
+            bb = float(net[rotation])
+            duplicate_net_by_individual[candidate.id] = duplicate_net_by_individual.get(candidate.id, 0.0) + bb
+            duplicate_hands_by_individual[candidate.id] = duplicate_hands_by_individual.get(candidate.id, 0) + hands
+            duplicate_blocks_by_deme[deme_index].append((candidate.id, rotation, bb, hands))
+
+    history_limit = max(1, int(ecology.get("history_seasons", 10)))
+    for individual in (x for deme in demes for x in deme):
+        normal_hands = hands_played.get(individual.id, 0)
+        duplicate_hands = duplicate_hands_by_individual.get(individual.id, 0)
+        total_hands = normal_hands + duplicate_hands
+        if total_hands > 0:
+            within_energy_history = list(getattr(individual, "within_deme_energy_history", individual.energy_history))
+            within_hands_history = list(getattr(individual, "within_deme_hands_history", individual.hands_history))
+            if normal_hands > 0:
+                within_energy_history.append(individual.energy)
+                within_hands_history.append(normal_hands)
+            total_energy = individual.energy + duplicate_net_by_individual.get(individual.id, 0.0)
+            individual.energy_history.append(total_energy)
+            individual.hands_history.append(total_hands)
+            del individual.energy_history[:-history_limit]
+            del individual.hands_history[:-history_limit]
+            setattr(individual, "within_deme_energy_history", within_energy_history[-history_limit:])
+            setattr(individual, "within_deme_hands_history", within_hands_history[-history_limit:])
+
+    duplicate_noise_floor = max(0.0, float(ecology.get("duplicate_noise_floor_sd_per_200_hands", 5.0)))
+    duplicate_noise_by_deme = _paired_noise_sd_by_deme(duplicate_blocks_by_deme, duplicate_noise_floor)
+    for deme_index, adults in enumerate(adult_demes):
+        noise_sd = duplicate_noise_by_deme[deme_index]
+        for individual in adults:
+            hands = duplicate_hands_by_individual.get(individual.id, 0)
+            if hands <= 0:
+                continue
+            score = 100.0 * duplicate_net_by_individual[individual.id] / hands
+            score_history = list(getattr(individual, "duplicate_score_history", []))
+            hands_history = list(getattr(individual, "duplicate_hands_history", []))
+            noise_history = list(getattr(individual, "duplicate_noise_history", []))
+            score_history.append(score)
+            hands_history.append(hands)
+            noise_history.append(noise_sd)
+            setattr(individual, "duplicate_score_history", score_history[-history_limit:])
+            setattr(individual, "duplicate_hands_history", hands_history[-history_limit:])
+            setattr(individual, "duplicate_noise_history", noise_history[-history_limit:])
+
+    def bb_per_100(bb: float, hands: int) -> float | None:
+        return 100.0 * bb / hands if hands else None
+
+    accounting = {
+        "baseline_bots": {
+            "net_bb": baseline_net_bb, "seats": baseline_seats,
+            "hands": baseline_hands,
+            "bb_per_100": bb_per_100(baseline_net_bb, baseline_hands),
+        },
+        "by_exposure": {
+            key: {
+                "net_bb": exposure_net[key], "hands": exposure_hands[key],
+                "bb_per_100": bb_per_100(exposure_net[key], exposure_hands[key]),
+                "participation": exposure_participation[key],
+                "unique_individuals": len(exposure_individuals[key]),
+            }
+            for key in exposure_net
+        },
+        "net_bb_by_home_deme": net_by_home_deme,
+        "home_table_net_bb_by_deme": home_table_net_by_deme,
+        "visitor_net_bb_by_home_deme": visitor_net_by_home_deme,
+        "visitor_net_bb_by_host_deme": visitor_net_by_host_deme,
+        "fitness_configuration": {
+            "duplicate_hand_fraction": duplicate_share,
+            "within_deme_fitness_weight": float(ecology.get("within_deme_fitness_weight", 0.35)),
+            "duplicate_fitness_weight": float(ecology.get("duplicate_fitness_weight", 0.65)),
+            "fitness_transform_scale_bb_per_100": float(ecology.get("fitness_transform_scale_bb_per_100", 50.0)),
+            "duplicate_selection_prior_variance": float(ecology.get("duplicate_selection_prior_variance", 1000.0)),
+            "duplicate_noise_sd_per_200_hands": duplicate_noise_by_deme,
+            "duplicate_panel_refresh_generations": int(ecology.get("duplicate_panel_refresh_generations", 25)),
+            "duplicate_panel_fossil_min_age": int(ecology.get("duplicate_panel_fossil_min_age", 25)),
+            "panel_size": len(panel_seats),
+            "panel_last_refresh_generation": panel_state.get("last_refresh_generation") if panel_state else None,
+        },
+        "duplicate_panel": {
+            "baseline_count": int(panel_state.get("baseline_count", 0)) if panel_state else 0,
+            "founder_count": int(panel_state.get("founder_count", 0)) if panel_state else 0,
+            "fossil_count": int(panel_state.get("fossil_count", 0)) if panel_state else 0,
+            "hands_by_individual": duplicate_hands_by_individual,
+        },
+    }
+
+    if not ecology.get("selection_enabled", True):
+        for individual in (x for deme in demes for x in deme):
+            individual.fitness = 1.0
+        accounting["fitness_components"] = []
+        accounting["duplicate_score_sd_bb_per_100"] = None
+        return accounting
+
+    strength = float(ecology.get("selection_strength", 0.7))
+    prior_variance = max(0.0, float(ecology.get("selection_prior_variance", 400.0)))
+    noise_sd = max(0.0, float(ecology.get("selection_noise_sd_per_200_hands", 65.0)))
+    duplicate_prior = max(0.0, float(ecology.get("duplicate_selection_prior_variance", 1000.0)))
+    duplicate_fallback_noise = max(0.0, float(ecology.get("duplicate_selection_noise_fallback_sd_per_200_hands", 65.0)))
+    scale = max(1e-9, float(ecology.get("fitness_transform_scale_bb_per_100", 50.0)))
+    within_weight = max(0.0, float(ecology.get("within_deme_fitness_weight", 0.35)))
+    duplicate_weight = max(0.0, float(ecology.get("duplicate_fitness_weight", 0.65)))
+    fitness_components = []
+    all_duplicate_scores = []
+    for deme_index, deme in enumerate(demes):
+        ecology_scores = []
+        duplicate_scores = []
+        combined_scores = []
+        fitness_values = []
+        for individual in deme:
+            within_energy_history = list(getattr(individual, "within_deme_energy_history", individual.energy_history))
+            within_hands_history = list(getattr(individual, "within_deme_hands_history", individual.hands_history))
+            has_ecology = bool(within_energy_history and within_hands_history)
+            duplicate_score_history = list(getattr(individual, "duplicate_score_history", []))
+            duplicate_hands_history = list(getattr(individual, "duplicate_hands_history", []))
+            duplicate_noise_history = list(getattr(individual, "duplicate_noise_history", []))
+            has_duplicate = bool(duplicate_score_history and duplicate_hands_history)
+            ecology_score = shrunk_bb_per_100(
+                within_energy_history, within_hands_history, prior_variance, noise_sd,
+            ) if has_ecology else 0.0
+            duplicate_score = shrunk_paired_bb_per_100(
+                duplicate_score_history, duplicate_hands_history, duplicate_noise_history,
+                duplicate_prior, duplicate_fallback_noise,
+            ) if has_duplicate else 0.0
+            active_weights = (within_weight if has_ecology else 0.0, duplicate_weight if has_duplicate else 0.0)
+            weight_total = sum(active_weights)
+            if weight_total <= 0.0:
+                individual.fitness = 1.0
+                continue
+            combined_score = (
+                active_weights[0] * ecology_score + active_weights[1] * duplicate_score
+            ) / weight_total
+            individual.fitness = energy_fitness(combined_score, 100, strength, scale)
+            if has_ecology:
+                ecology_scores.append(ecology_score)
+            if has_duplicate:
+                duplicate_scores.append(duplicate_score)
+                all_duplicate_scores.append(duplicate_score)
+            combined_scores.append(combined_score)
+            fitness_values.append(individual.fitness)
+        ecology_mean, ecology_sd = _mean_sd(ecology_scores)
+        duplicate_mean, duplicate_sd = _mean_sd(duplicate_scores)
+        combined_mean, combined_sd = _mean_sd(combined_scores)
+        fitness_mean, _ = _mean_sd(fitness_values)
+        fitness_components.append({
+            "deme": deme_index,
+            "individuals": len(combined_scores),
+            "within_deme": {
+                "weight": within_weight,
+                "mean_shrunk_bb_per_100": ecology_mean if ecology_scores else None,
+                "sd_shrunk_bb_per_100": ecology_sd if ecology_scores else None,
+            },
+            "duplicate": {
+                "weight": duplicate_weight,
+                "mean_shrunk_bb_per_100": duplicate_mean if duplicate_scores else None,
+                "sd_shrunk_bb_per_100": duplicate_sd if duplicate_scores else None,
+                "noise_sd_per_200_hands": duplicate_noise_by_deme[deme_index],
+            },
+            "combined": {
+                "mean_bb_per_100": combined_mean if combined_scores else None,
+                "sd_bb_per_100": combined_sd if combined_scores else None,
+                "mean_fitness": fitness_mean if fitness_values else None,
+            },
+        })
+    accounting["fitness_components"] = fitness_components
+    _, duplicate_score_sd = _mean_sd(all_duplicate_scores)
+    accounting["duplicate_score_sd_bb_per_100"] = duplicate_score_sd if all_duplicate_scores else None
+    accounting["fitness_transform_saturation_bb_per_100"] = 3.0 * scale / max(1e-9, strength)
+    return accounting
+
+
+def _duplicate_fossil_score(individual: Individual, ecology: dict[str, Any]) -> float | None:
+    score_history = list(getattr(individual, "duplicate_score_history", []))
+    hands_history = list(getattr(individual, "duplicate_hands_history", []))
+    if not score_history or not hands_history:
+        return None
+    return shrunk_paired_bb_per_100(
+        score_history, hands_history,
+        list(getattr(individual, "duplicate_noise_history", [])),
+        float(ecology.get("duplicate_selection_prior_variance", 1000.0)),
+        float(ecology.get("duplicate_selection_noise_fallback_sd_per_200_hands", 65.0)),
+    )
+
+
+def _individual_combined_score(individual: Individual, ecology: dict[str, Any]) -> float:
+    within_energy_history = list(getattr(individual, "within_deme_energy_history", individual.energy_history))
+    within_hands_history = list(getattr(individual, "within_deme_hands_history", individual.hands_history))
+    has_ecology = bool(within_energy_history and within_hands_history)
+    duplicate_score = _duplicate_fossil_score(individual, ecology)
+    has_duplicate = duplicate_score is not None
+    if not has_ecology and not has_duplicate:
+        return 0.0
+    ecology_score = shrunk_bb_per_100(
+        within_energy_history, within_hands_history,
+        float(ecology.get("selection_prior_variance", 400.0)),
+        float(ecology.get("selection_noise_sd_per_200_hands", 65.0)),
+    )
+    if duplicate_score is None:
+        return ecology_score
+    if not has_ecology:
+        return duplicate_score
+    within_weight = max(0.0, float(ecology.get("within_deme_fitness_weight", 0.35)))
+    duplicate_weight = max(0.0, float(ecology.get("duplicate_fitness_weight", 0.65)))
+    weight_total = within_weight + duplicate_weight
+    if weight_total <= 0.0:
+        return 0.0
+    return (within_weight * ecology_score + duplicate_weight * duplicate_score) / weight_total
+
+
+def _fossil_score(individual: Individual, ecology: dict[str, Any]) -> float:
+    duplicate_score = _duplicate_fossil_score(individual, ecology)
+    if duplicate_score is not None:
+        return duplicate_score
+    within_energy_history = list(getattr(individual, "within_deme_energy_history", individual.energy_history))
+    within_hands_history = list(getattr(individual, "within_deme_hands_history", individual.hands_history))
+    return shrunk_bb_per_100(
+        within_energy_history, within_hands_history,
+        float(ecology.get("selection_prior_variance", 400.0)),
+        float(ecology.get("selection_noise_sd_per_200_hands", 65.0)),
+    )
+
+
+def _selection_parent_snapshot(demes: list[list[Individual]], ecology: dict[str, Any]) -> list[dict[str, Any]]:
+    """Capture selection traits before reproduction mutates survivor ages."""
+    snapshot = []
+    for individual in sorted(
+        (item for deme in demes for item in deme if item.age >= 1),
+        key=lambda item: item.id,
+    ):
+        traits = individual.phenotype()
+        snapshot.append({
+            "individual": individual.id,
+            "age": float(individual.age),
+            "deme": individual.deme,
+            "species": individual.species,
+            "poker_score": _individual_combined_score(individual, ecology),
+            "fecundity": traits["lh_fecundity"],
+            "selfing": traits["lh_selfing"],
+        })
+    return snapshot
+
+
+def _reproduction_metrics(
+    parent_snapshot: list[dict[str, Any]], children: list[Individual],
+) -> dict[str, Any]:
+    """Summarize gamete contributions, marginal differentials and joint gradients."""
+    parent_counts: Counter[str] = Counter()
+    parentage_demes = {item["individual"]: item["deme"] for item in parent_snapshot}
+    parentage_species = {item["individual"]: item["species"] for item in parent_snapshot}
+    selfed = 0
+    cross_deme = 0
+    cross_species = 0
+    for child in children:
+        first, second = child.parents
+        if first:
+            parent_counts[first] += 1
+        if second:
+            parent_counts[second] += 1
+        if first and second and first == second:
+            selfed += 1
+        if first in parentage_demes and second in parentage_demes and parentage_demes[first] != parentage_demes[second]:
+            cross_deme += 1
+        if first in parentage_species and second in parentage_species and parentage_species[first] != parentage_species[second]:
+            cross_species += 1
+
+    score_by_id = {item["individual"]: item["poker_score"] for item in parent_snapshot}
+    fecundity_by_id = {item["individual"]: item["fecundity"] for item in parent_snapshot}
+    selfing_by_id = {item["individual"]: item["selfing"] for item in parent_snapshot}
+    age_by_id = {item["individual"]: item["age"] for item in parent_snapshot}
+
+    def covariance(values: dict[str, float]) -> float:
+        if not parent_snapshot:
+            return 0.0
+        offspring_mean = sum(parent_counts[item["individual"]] for item in parent_snapshot) / len(parent_snapshot)
+        value_mean = sum(values[item["individual"]] for item in parent_snapshot) / len(parent_snapshot)
+        return sum(
+            (parent_counts[item["individual"]] - offspring_mean) * (values[item["individual"]] - value_mean)
+            for item in parent_snapshot
+        ) / len(parent_snapshot)
+
+    counts_by_parent = [
+        {"individual": item["individual"], "offspring_count": parent_counts[item["individual"]]}
+        for item in parent_snapshot
+    ]
+    count_distribution = Counter(parent_counts[item["individual"]] for item in parent_snapshot)
+
+    traits = {
+        "poker_score": score_by_id,
+        "fecundity": fecundity_by_id,
+        "selfing": selfing_by_id,
+        "age": age_by_id,
+    }
+    differential_numerators = {name: 0.0 for name in traits}
+    differential_denominators = {name: 0.0 for name in traits}
+    gradient_demes = 0
+    trait_names = list(traits)
+    gradient_gram = [[0.0 for _ in trait_names] for _ in trait_names]
+    gradient_response = [0.0 for _ in trait_names]
+    snapshots_by_deme: dict[int, list[dict[str, Any]]] = {}
+    for item in parent_snapshot:
+        snapshots_by_deme.setdefault(int(item["deme"]), []).append(item)
+    for items in snapshots_by_deme.values():
+        total_gametes = sum(parent_counts[item["individual"]] for item in items)
+        if not items or total_gametes <= 0:
+            continue
+        mean_gametes = total_gametes / len(items)
+        relative_gametes = [parent_counts[item["individual"]] / mean_gametes for item in items]
+        gradient_demes += 1
+        z_by_name: dict[str, list[float]] = {}
+        for name, values in traits.items():
+            trait_values = [values[item["individual"]] for item in items]
+            trait_mean = sum(trait_values) / len(trait_values)
+            trait_variance = sum((value - trait_mean) ** 2 for value in trait_values) / len(trait_values)
+            if trait_variance <= 1e-15:
+                z_by_name[name] = [0.0 for _ in items]
+                continue
+            trait_sd = math.sqrt(trait_variance)
+            z_values = [(value - trait_mean) / trait_sd for value in trait_values]
+            z_by_name[name] = z_values
+            differential_numerators[name] += sum(
+                z_value * (relative - 1.0)
+                for z_value, relative in zip(z_values, relative_gametes)
+            )
+            differential_denominators[name] += sum(value * value for value in z_values)
+
+        z_rows = [
+            [z_by_name[name][row] for name in trait_names]
+            for row in range(len(items))
+        ]
+        for z_row, relative in zip(z_rows, relative_gametes):
+            response = relative - 1.0
+            for left in range(len(trait_names)):
+                gradient_response[left] += z_row[left] * response
+                for right in range(len(trait_names)):
+                    gradient_gram[left][right] += z_row[left] * z_row[right]
+
+    standardized_differentials = {
+        name: differential_numerators[name] / differential_denominators[name]
+        if differential_denominators[name] > 0 else 0.0
+        for name in traits
+    }
+    active_traits = [
+        index for index, name in enumerate(trait_names)
+        if differential_denominators[name] > 0
+    ]
+    if active_traits:
+        active_gram = [[gradient_gram[i][j] for j in active_traits] for i in active_traits]
+        active_response = [gradient_response[i] for i in active_traits]
+        active_coefficients, rank = _solve_linear_system(active_gram, active_response)
+    else:
+        active_coefficients, rank = [], 0
+    rank_deficient = bool(active_traits and rank < len(active_traits))
+    if rank_deficient:
+        # Collinear traits do not have individually identifiable joint effects.
+        # Report marginal estimates for those columns and label the fallback.
+        standardized_gradients = dict(standardized_differentials)
+    else:
+        standardized_gradients = {name: 0.0 for name in traits}
+        for index, coefficient in zip(active_traits, active_coefficients):
+            standardized_gradients[trait_names[index]] = coefficient
+    return {
+        "offspring_count": len(children),
+        "selfed_offspring_count": selfed,
+        "selfed_offspring_fraction": selfed / len(children) if children else 0.0,
+        "offspring_count_distribution": {str(key): count_distribution[key] for key in sorted(count_distribution)},
+        "offspring_counts_by_parent": counts_by_parent,
+        "selection_differentials": {
+            "parent_count": len(parent_snapshot),
+            "covariance_offspring_count_poker_score": covariance(score_by_id),
+            "covariance_offspring_count_fecundity": covariance(fecundity_by_id),
+            "covariance_offspring_count_selfing": covariance(selfing_by_id),
+            "covariance_offspring_count_age": covariance(age_by_id),
+        },
+        "standardized_selection_differentials": {
+            **standardized_differentials,
+            "pooled_deme_count": gradient_demes,
+            "response": "marginal relative gamete contributions within parental deme",
+        },
+        "standardized_selection_gradients": {
+            **standardized_gradients,
+            "pooled_deme_count": gradient_demes,
+            "response": "joint relative gamete contributions within parental deme",
+        },
+        "standardized_selection_gradient_diagnostics": {
+            "method": "pooled within-deme standardized multiple regression",
+            "active_predictor_count": len(active_traits),
+            "design_rank": rank,
+            "rank_deficient": rank_deficient,
+            "rank_deficient_fallback": "marginal_differentials" if rank_deficient else None,
+        },
+        "realized_parentage": {
+            "cross_deme_offspring_count": cross_deme,
+            "cross_deme_offspring_fraction": cross_deme / len(children) if children else 0.0,
+            "cross_species_offspring_count": cross_species,
+            "cross_species_offspring_fraction": cross_species / len(children) if children else 0.0,
+        },
+    }
+
+
+def _solve_linear_system(matrix: list[list[float]], vector: list[float]) -> tuple[list[float], int]:
+    """Solve a small dense system with partial pivoting; return rank for diagnostics."""
+    size = len(vector)
+    if size == 0:
+        return [], 0
+    augmented = [list(row) + [float(rhs)] for row, rhs in zip(matrix, vector)]
+    scale = max((abs(value) for row in matrix for value in row), default=0.0)
+    tolerance = max(1e-12, scale * 1e-10)
+    pivot_columns: list[int] = []
+    pivot_row = 0
+    for column in range(size):
+        candidate = max(range(pivot_row, size), key=lambda row: abs(augmented[row][column]), default=pivot_row)
+        if pivot_row >= size or abs(augmented[candidate][column]) <= tolerance:
+            continue
+        augmented[pivot_row], augmented[candidate] = augmented[candidate], augmented[pivot_row]
+        pivot = augmented[pivot_row][column]
+        augmented[pivot_row] = [value / pivot for value in augmented[pivot_row]]
+        for row in range(size):
+            if row == pivot_row:
+                continue
+            factor = augmented[row][column]
+            if abs(factor) > tolerance:
+                augmented[row] = [
+                    value - factor * pivot_value
+                    for value, pivot_value in zip(augmented[row], augmented[pivot_row])
+                ]
+        pivot_columns.append(column)
+        pivot_row += 1
+        if pivot_row >= size:
+            break
+    solution = [0.0 for _ in range(size)]
+    for row, column in enumerate(pivot_columns):
+        solution[column] = augmented[row][-1]
+    return solution, len(pivot_columns)
+
+
+def _append_generation_outputs(
+    run_dir: Path, generation: int, demes: list[list[Individual]], metrics: dict[str, Any],
+    event_logs: list[dict[str, Any]], lineage_records: list[dict[str, Any]], config: dict[str, Any],
+    run_seed: int = 0, run_id: str = "unknown",
+) -> None:
+    for event in event_logs:
+        _json_line(run_dir / "events.jsonl", event)
+    _json_line(run_dir / "metrics.jsonl", metrics)
+    for record in lineage_records:
+        _json_line(run_dir / "lineage.jsonl", record)
+    count = int(config.get("fossil_count", 3))
+    ecology = config.get("ecology", {})
+    minimum_hands = max(0, int(config.get("fossil_min_hands", 600)))
+    eligible = [
+        x for deme in demes for x in deme
+        if x.energy_history and sum(x.hands_history) >= minimum_hands
+    ]
+    champions = sorted(eligible, key=lambda x: _fossil_score(x, ecology), reverse=True)[:max(0, count)]
+    for individual in champions:
+        expressed = individual.phenotype()
+        total_hands = sum(individual.hands_history)
+        mean_bb_per_100 = 100.0 * sum(individual.energy_history) / max(1, total_hands)
+        shrunk_score = _fossil_score(individual, ecology)
+        _json_line(run_dir / "fossils.jsonl", {
+            "generation": generation, "id": individual.id,
+            "run_seed": run_seed, "run_id": run_id,
+            "shrunk_score": shrunk_score, "hands": total_hands,
+            "multi_season_energy": sum(individual.energy_history) / max(1, len(individual.energy_history)),
+            "multi_season_energy_stats": {
+                "seasons": len(individual.energy_history),
+                "mean_net_bb_per_season": sum(individual.energy_history) / max(1, len(individual.energy_history)),
+                "mean_bb_per_100": mean_bb_per_100,
+                "total_hands": total_hands,
+                "energy_history": list(individual.energy_history),
+                "hands_history": list(individual.hands_history),
+            },
+            "energy_history": list(individual.energy_history), "hands_history": list(individual.hands_history),
+            "genome": individual.genome,
+            "phenotype": {gene: expressed[gene] for gene in STRATEGY_GENES},
+            "life_history": {gene: expressed[gene] for gene in LIFE_HISTORY_GENES},
+            "neutral": {gene: expressed[gene] for gene in NEUTRAL_GENES},
+            "load_noise": individual.load_noise(), "species": individual.species,
+            "deme": individual.deme, "founder": individual.founder,
+            "ancestry": dict(individual.ancestry),
+        })
+
+
+def _initial_checkpoint(
+    run_dir: Path, config: dict[str, Any], population: list[list[Individual]], capacities: list[int],
+    rng: random.Random, next_id: int, roots: list[dict[str, Any]], founder_pool: list[Individual], seed: int,
+    next_species_label: int = 0, run_id: str | None = None,
+) -> dict[str, Any]:
+    for record in roots:
+        _json_line(run_dir / "lineage.jsonl", record)
+    living = [individual for deme in population for individual in deme]
+    kinship = initialize_kinship_matrix(living)
+    checkpoint = {
+        "version": 2, "config": config, "population": population, "capacities": capacities,
+        "rng_state": rng.getstate(), "next_id": next_id, "next_generation": 0,
+        "previous_neutral_het": None, "baseline_neutral_het": None, "neutral_het_history": [],
+        "neutral_het_history_by_deme": [],
+        "species_labels": sorted({
+            individual.species for deme in population for individual in deme
+            if is_allocated_species_id(individual.species)
+        }),
+        "next_species_label": int(next_species_label),
+        "runtime": {"climate_shifts": [], "capacity_changes": [], "mutagen_bursts": [], "migration_cuts": []},
+        "founder_pool": founder_pool, "seed": seed, "run_id": run_id or uuid.uuid4().hex,
+        "code_version": CODE_VERSION, "individual_schema_version": INDIVIDUAL_SCHEMA_VERSION,
+        "kinship": kinship, "legacy_kinship_assumed_unrelated_count": 0,
+        "output_offsets": _offsets(run_dir),
+    }
+    _atomic_checkpoint(run_dir / "checkpoint.pkl", checkpoint)
+    return checkpoint
+
+
+def _save_run_metadata(
+    run_dir: Path, config: dict[str, Any], seed: int, run_id: str | None = None,
+) -> None:
+    payload = {"seed": seed, "config": config, "format": 2}
+    if run_id is not None:
+        payload["run_id"] = run_id
+    _write_json_atomic(run_dir / "run.json", payload)
+    for filename in ("metrics.jsonl", "events.jsonl", "lineage.jsonl", "fossils.jsonl"):
+        (run_dir / filename).touch(exist_ok=True)
+
+
+def evolve(
+    config: dict[str, Any] | str | Path, out_dir: str | Path, generations: int | None = None,
+    workers: int | None = None, seed: int | None = None, play_table: Callable[..., Any] | None = None,
+) -> Path:
+    if isinstance(config, (str, Path)):
+        config_data = json.loads(Path(config).read_text(encoding="utf-8"))
+    else:
+        config_data = json.loads(json.dumps(config))
+    if generations is not None:
+        config_data["generations"] = int(generations)
+    if workers is not None:
+        config_data.setdefault("runtime", {})["workers"] = min(2, max(1, int(workers)))
+    if seed is not None:
+        config_data["seed"] = int(seed)
+    master_seed = int(config_data.get("seed", 20261204))
+    run_dir = Path(out_dir).resolve()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    with _RunLock(run_dir):
+        if (run_dir / "checkpoint.pkl").exists():
+            raise FileExistsError(f"Run directory is already initialized: {run_dir}; use resume_run()")
+        unexpected = [path.name for path in run_dir.iterdir() if path.name != "run.lock"]
+        if unexpected:
+            raise FileExistsError(
+                f"Run directory contains existing files with unknown provenance: {', '.join(sorted(unexpected))}; "
+                "choose an empty directory"
+            )
+        run_id = uuid.uuid4().hex
+        _save_run_metadata(run_dir, config_data, master_seed, run_id)
+        rng = random.Random(master_seed)
+        species_label_counter = [0]
+        population, capacities, next_id, roots, founder_pool = _seed_population(
+            config_data, rng, species_label_counter=species_label_counter,
+        )
+        checkpoint = _initial_checkpoint(
+            run_dir, config_data, population, capacities, rng, next_id, roots, founder_pool,
+            master_seed, species_label_counter[0], run_id,
+        )
+        _continue(checkpoint, run_dir, play_table, workers)
+    return run_dir
+
+
+def resume_run(
+    run_dir: str | Path, generations: int | None = None, workers: int | None = None,
+    play_table: Callable[..., Any] | None = None,
+) -> Path:
+    directory = Path(run_dir).resolve()
+    if not directory.is_dir():
+        raise FileNotFoundError(f"Cannot resume: run directory does not exist or is not a directory: {directory}")
+    with _RunLock(directory):
+        metadata_path = directory / "run.json"
+        checkpoint_path = directory / "checkpoint.pkl"
+        readable_metadata_seed: int | None = None
+        readable_metadata_run_id: str | None = None
+        try:
+            metadata = _load_run_metadata(metadata_path)
+        except RuntimeError:
+            if not checkpoint_path.is_file():
+                raise
+            readable_metadata_seed = _recoverable_metadata_seed(metadata_path)
+            readable_metadata_run_id = _recoverable_metadata_run_id(metadata_path)
+            metadata = None
+        if not checkpoint_path.is_file():
+            raise RuntimeError(f"Cannot resume {directory}: checkpoint.pkl is missing; existing run outputs were left untouched")
+        try:
+            with checkpoint_path.open("rb") as stream:
+                checkpoint = pickle.load(stream)
+        except Exception as exc:
+            raise RuntimeError(f"Cannot resume {directory}: checkpoint.pkl cannot be read") from exc
+        _validate_checkpoint(checkpoint, directory, metadata, validate_instance_schema=False)
+        if readable_metadata_seed is not None and readable_metadata_seed != checkpoint["seed"]:
+            raise RuntimeError(f"Cannot resume {directory}: readable run.json seed conflicts with checkpoint provenance")
+        if (
+            readable_metadata_run_id is not None
+            and checkpoint.get("run_id") is not None
+            and readable_metadata_run_id != checkpoint.get("run_id")
+        ):
+            raise RuntimeError(f"Cannot resume {directory}: readable run.json run_id conflicts with checkpoint provenance")
+        _truncate_to_offsets(directory, checkpoint["output_offsets"])
+        _upgrade_individual_schema(checkpoint, directory)
+        _validate_checkpoint(checkpoint, directory, metadata)
+        if generations is not None:
+            checkpoint["config"]["generations"] = int(generations)
+        if workers is not None:
+            checkpoint["config"].setdefault("runtime", {})["workers"] = min(2, max(1, int(workers)))
+        if not checkpoint.get("run_id") and metadata is not None:
+            checkpoint["run_id"] = metadata.get("run_id")
+        if not checkpoint["run_id"]:
+            checkpoint["run_id"] = uuid.uuid4().hex
+        if checkpoint.get("individual_schema_version") in (None, 1):
+            checkpoint["individual_schema_version"] = INDIVIDUAL_SCHEMA_VERSION
+        old_code_version = str(checkpoint.get("code_version") or "6aeae03")
+        if old_code_version != CODE_VERSION:
+            _json_line(directory / "events.jsonl", {
+                "event": "code_upgrade",
+                "generation": int(checkpoint["next_generation"]),
+                "from_version": old_code_version,
+                "to_version": CODE_VERSION,
+            })
+            checkpoint["code_version"] = CODE_VERSION
+        checkpoint["output_offsets"] = _offsets(directory)
+        # Commit mutable run settings before publishing them in run.json. If a
+        # later generation is interrupted, the checkpoint remains authoritative.
+        _atomic_checkpoint(checkpoint_path, checkpoint)
+        _write_json_atomic(directory / "run.json", {
+            "seed": checkpoint["seed"], "run_id": checkpoint["run_id"],
+            "config": checkpoint["config"], "format": 2,
+        })
+        _continue(checkpoint, directory, play_table, workers)
+    return directory
+
+
+def _load_run_metadata(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise RuntimeError(f"Cannot resume: valid run.json is required at {path}")
+    try:
+        metadata = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Cannot resume: run.json is unreadable or invalid JSON: {path}") from exc
+    metadata_format = metadata.get("format", 1) if isinstance(metadata, dict) else None
+    if (
+        not isinstance(metadata, dict)
+        or not isinstance(metadata.get("config"), dict)
+        or not isinstance(metadata.get("seed"), int)
+        or isinstance(metadata.get("seed"), bool)
+        or isinstance(metadata_format, bool)
+        or metadata_format not in (1, 2)
+        or ("run_id" in metadata and (not isinstance(metadata.get("run_id"), str) or not metadata["run_id"]))
+    ):
+        raise RuntimeError(f"Cannot resume: run.json has an invalid format or is missing config/seed: {path}")
+    return metadata
+
+
+def _run_identity_config(config: dict[str, Any]) -> dict[str, Any]:
+    identity = json.loads(json.dumps(config))
+    identity.pop("generations", None)
+    runtime = identity.get("runtime")
+    if isinstance(runtime, dict):
+        runtime.pop("workers", None)
+        if not runtime:
+            identity.pop("runtime", None)
+    return identity
+
+
+def _validate_checkpoint(
+    checkpoint: Any, directory: Path, metadata: dict[str, Any] | None,
+    validate_instance_schema: bool = True,
+) -> None:
+    if not isinstance(checkpoint, dict):
+        raise RuntimeError(f"Cannot resume {directory}: checkpoint is not a valid object")
+    if checkpoint.get("version") != 2:
+        raise RuntimeError(
+            f"Cannot resume {directory}: checkpoint format {checkpoint.get('version')!r} is unsupported; "
+            "format 2 is required because older runs lack hands_history/ancestry state"
+        )
+    required = {
+        "config", "population", "capacities", "rng_state", "next_id", "next_generation",
+        "previous_neutral_het", "baseline_neutral_het", "neutral_het_history",
+        "neutral_het_history_by_deme", "next_species_label", "species_labels",
+        "runtime", "founder_pool", "seed", "output_offsets",
+    }
+    missing = required - checkpoint.keys()
+    if missing:
+        raise RuntimeError(f"Cannot resume {directory}: checkpoint is missing fields: {', '.join(sorted(missing))}")
+    if not isinstance(checkpoint.get("config"), dict):
+        raise RuntimeError(f"Cannot resume {directory}: checkpoint config is invalid")
+    if not isinstance(checkpoint.get("seed"), int) or isinstance(checkpoint.get("seed"), bool):
+        raise RuntimeError(f"Cannot resume {directory}: checkpoint seed is invalid")
+    checkpoint_schema_version = checkpoint.get("individual_schema_version")
+    if (
+        isinstance(checkpoint_schema_version, bool)
+        or checkpoint_schema_version not in (None, 1, INDIVIDUAL_SCHEMA_VERSION)
+    ):
+        raise RuntimeError(f"Cannot resume {directory}: checkpoint individual schema version is unsupported")
+    checkpoint_run_id = checkpoint.get("run_id")
+    if checkpoint_run_id is not None and (not isinstance(checkpoint_run_id, str) or not checkpoint_run_id):
+        raise RuntimeError(f"Cannot resume {directory}: checkpoint run_id is invalid")
+    if metadata is not None and checkpoint.get("seed") != metadata["seed"]:
+        raise RuntimeError(f"Cannot resume {directory}: run.json seed does not match checkpoint provenance")
+    if (
+        metadata is not None
+        and metadata.get("run_id") is not None
+        and checkpoint_run_id is not None
+        and checkpoint_run_id != metadata["run_id"]
+    ):
+        raise RuntimeError(f"Cannot resume {directory}: run.json run_id does not match checkpoint provenance")
+    if (
+        metadata is not None
+        and _run_identity_config(checkpoint["config"]) != _run_identity_config(metadata["config"])
+    ):
+        raise RuntimeError(f"Cannot resume {directory}: run.json config conflicts with checkpoint run identity")
+    population = checkpoint["population"]
+    if not isinstance(population, list) or any(not isinstance(deme, list) for deme in population):
+        raise RuntimeError(f"Cannot resume {directory}: checkpoint population structure is invalid")
+    founder_pool = checkpoint["founder_pool"]
+    if not isinstance(founder_pool, list):
+        raise RuntimeError(f"Cannot resume {directory}: checkpoint founder pool is invalid")
+    checkpoint_individuals = [individual for deme in population for individual in deme] + founder_pool
+    for individual in checkpoint_individuals:
+        if not isinstance(individual, Individual):
+            raise RuntimeError(f"Cannot resume {directory}: checkpoint contains an invalid individual")
+        if not validate_instance_schema:
+            continue
+        state = getattr(individual, "__dict__", {})
+        if not all(name in state for name in (
+            "hands_history", "ancestry", "birth_mode", "pedigree_inbreeding",
+            "schema_version", "kinship",
+        )) or state.get("schema_version") != INDIVIDUAL_SCHEMA_VERSION:
+            raise RuntimeError(
+                f"Cannot resume {directory}: checkpoint contains an unsupported individual instance schema"
+            )
+    offsets = checkpoint["output_offsets"]
+    if not isinstance(offsets, dict):
+        raise RuntimeError(f"Cannot resume {directory}: checkpoint output offsets are invalid")
+    for filename in ("metrics.jsonl", "events.jsonl", "lineage.jsonl", "fossils.jsonl"):
+        size = offsets.get(filename)
+        path = directory / filename
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            raise RuntimeError(f"Cannot resume {directory}: checkpoint offset for {filename} is invalid")
+        if size > 0 and (not path.is_file() or path.stat().st_size < size):
+            raise RuntimeError(f"Cannot resume {directory}: {filename} is shorter than its committed checkpoint offset")
+
+
+def _continue(checkpoint: dict[str, Any], run_dir: Path, play_table: Callable[..., Any] | None, workers_arg: int | None) -> None:
+    try:
+        _continue_generations(checkpoint, run_dir, play_table, workers_arg)
+    finally:
+        _shutdown_executor()
+
+
+def _continue_generations(checkpoint: dict[str, Any], run_dir: Path, play_table: Callable[..., Any] | None, workers_arg: int | None) -> None:
+    config = checkpoint["config"]
+    rng = random.Random()
+    rng.setstate(checkpoint["rng_state"])
+    population: list[list[Individual]] = checkpoint["population"]
+    capacities: list[int] = checkpoint["capacities"]
+    next_id = checkpoint["next_id"]
+    runtime = checkpoint["runtime"]
+    start = checkpoint["next_generation"]
+    stop = int(config.get("generations", 1))
+    configured_workers = config.get("runtime", {}).get("workers")
+    if workers_arg is not None:
+        workers = min(2, max(1, int(workers_arg)))
+    elif configured_workers is None or int(configured_workers) <= 0:
+        workers = min(2, max(1, multiprocessing.cpu_count() - 1))
+    else:
+        workers = min(2, max(1, int(configured_workers)))
+    base_climate = dict(config.get("climate", {"stack_bb": 100.0, "ante_bb": 0.0, "table_size": 6}))
+    ecology = config.get("ecology", {})
+    event_config = config.get("events", {})
+    migration_cfg = config.get("migration", {})
+    previous_neutral = checkpoint.get("previous_neutral_het")
+    baseline_neutral = checkpoint.get("baseline_neutral_het")
+    neutral_history = list(checkpoint.get("neutral_het_history", []))
+    neutral_history_by_deme = list(checkpoint.get("neutral_het_history_by_deme", []))
+    for generation in range(start, stop):
+        pre_event_ids = {x.id for deme in population for x in deme}
+        old_species = {
+            label for label in checkpoint.get("species_labels", [])
+            if is_allocated_species_id(label)
+        }
+        runtime, climate, capacities, mutagen, blocked, event_logs = apply_events(
+            population, generation, event_config, runtime, rng,
+            new_id=lambda: _next_identifier(checkpoint),
+            founder_pool=checkpoint.get("founder_pool", []), base_climate=base_climate,
+            base_capacities=checkpoint["capacities"], load_loci=int(config.get("biology", {}).get("load_loci", 24)),
+        )
+        attach_kinship_matrix(
+            [individual for deme in population for individual in deme],
+            checkpoint["kinship"],
+        )
+        # synchronize IDs allocated inside event handlers, then replace closure with
+        # a generator bound to the same monotonic counter for reproduction.
+        next_id = checkpoint["next_id"]
+        energy_accounting = play_season(
+            population, climate, ecology, rng, play_table, workers,
+            generation=generation, founder_pool=checkpoint.get("founder_pool", []),
+            fossils_path=run_dir / "fossils.jsonl", run_seed=int(checkpoint["seed"]),
+            checkpoint_state=checkpoint,
+        )
+        speciation = config.get("speciation", {})
+        speciation_diagnostics = detect_species(
+            [x for deme in population for x in deme],
+            float(speciation.get("genetic_threshold", 0.20)),
+            hybrid_strength=float(config.get("biology", {}).get("hybrid_incompatibility", 10.0)),
+            generation=generation,
+            min_mating_success=_min_mating_success(speciation),
+            mating_attempts=int(ecology.get("mating_attempts", 3)),
+            selection_enabled=bool(ecology.get("selection_enabled", True)),
+            label_factory=lambda: _next_species_identifier(checkpoint),
+            return_diagnostics=True,
+        )
+        metrics = snapshot_metrics(
+            population, generation, capacities, climate, event_logs,
+            previous_neutral, baseline_neutral, bool(ecology.get("selection_enabled", True)),
+            neutral_history, neutral_history_by_deme,
+            int(checkpoint.get("legacy_kinship_assumed_unrelated_count", 0)),
+        )
+        metrics["energy_accounting"] = energy_accounting
+        if isinstance(speciation_diagnostics, dict):
+            metrics["reproductive_compatibility"] = {
+                key: value for key, value in speciation_diagnostics.items() if key != "groups"
+            }
+        current_h = metrics["heterozygosity"]["neutral"]
+        if baseline_neutral is None:
+            baseline_neutral = current_h
+        current_species = {
+            individual.species for deme in population for individual in deme
+            if is_allocated_species_id(individual.species)
+        }
+        current_heterozygosity = metrics["heterozygosity"]["overall"]
+        species_counts: dict[str, int] = {}
+        for deme in population:
+            for individual in deme:
+                species_counts[individual.species] = species_counts.get(individual.species, 0) + 1
+        new_species = current_species if generation == 0 else current_species - old_species
+        for species in sorted(new_species):
+            event_logs.append({
+                "generation": generation, "event": "speciation", "deme": None,
+                "parameters": {"species": species, "population": species_counts.get(species, 0), "initial": generation == 0},
+                "effect": {"heterozygosity_before": current_heterozygosity, "heterozygosity_after": current_heterozygosity, "heterozygosity_change": 0.0},
+            })
+        for species in sorted(old_species - current_species) if generation > 0 else ():
+            event_logs.append({
+                "generation": generation, "event": "species_extinction", "deme": None,
+                "parameters": {"species": species},
+                "effect": {"heterozygosity_before": current_heterozygosity, "heterozygosity_after": current_heterozygosity, "heterozygosity_change": 0.0},
+            })
+        metrics["events"] = list(event_logs)
+        metrics["species_births"] = sum(1 for event in event_logs if event.get("generation") == generation and event.get("event") == "speciation")
+        metrics["species_extinctions"] = sum(1 for event in event_logs if event.get("generation") == generation and event.get("event") == "species_extinction")
+        event_lineage = [_lineage_record(x) for deme in population for x in deme if x.id not in pre_event_ids]
+        # Current event-affected capacities are used during selection/regrowth.
+        parent_snapshot = _selection_parent_snapshot(population, ecology)
+        next_population, next_id, children = reproduce_generation(
+            population, capacities, generation, rng, config, next_id, mutagen,
+        )
+        metrics.update(_reproduction_metrics(parent_snapshot, children))
+        migration_proposals: list[dict[str, Any]] = []
+        move_records = migrate(
+            next_population, float(migration_cfg.get("rate", 0.01)),
+            str(migration_cfg.get("model", "island")), rng, capacities, blocked,
+            proposal_sink=migration_proposals,
+        )
+        metrics["migration_count"] = len(move_records)
+        metrics["migration_realized_count"] = len(move_records)
+        metrics["migration_proposal_count"] = len(migration_proposals)
+        metrics["migration_proposals"] = migration_proposals
+        for record in move_records:
+            event_logs.append({
+                "generation": generation, "event": "migration", "deme": record["from"],
+                "parameters": dict(record),
+                "effect": {"heterozygosity_before": current_heterozygosity, "heterozygosity_after": current_heterozygosity, "heterozygosity_change": 0.0},
+            })
+        metrics["events"] = list(event_logs)
+        metrics["species_births"] = sum(1 for event in event_logs if event.get("generation") == generation and event.get("event") == "speciation")
+        metrics["species_extinctions"] = sum(1 for event in event_logs if event.get("generation") == generation and event.get("event") == "species_extinction")
+        for child in children:
+            child_lineage = _lineage_record(child)
+            event_lineage.append(child_lineage)
+        # Reproduction IDs are monotonic, and the checkpoint is only committed after
+        # every append has reached disk. Extra pre-checkpoint writes are rolled back.
+        _append_generation_outputs(
+            run_dir, generation, population, metrics, event_logs, event_lineage, config,
+            int(checkpoint["seed"]), str(checkpoint["run_id"]),
+        )
+        previous_neutral = current_h
+        neutral_history.append((generation, current_h))
+        neutral_history = neutral_history[-20:]
+        current_neutral_by_deme = metrics["neutral_heterozygosity_by_deme"]
+        while len(neutral_history_by_deme) < len(current_neutral_by_deme):
+            neutral_history_by_deme.append([])
+        neutral_history_by_deme = neutral_history_by_deme[:len(current_neutral_by_deme)]
+        for index, value in enumerate(current_neutral_by_deme):
+            neutral_history_by_deme[index].append((generation, value))
+            neutral_history_by_deme[index] = neutral_history_by_deme[index][-20:]
+        kinship = prune_kinship_matrix(
+            [individual for deme in next_population for individual in deme],
+            checkpoint["kinship"],
+        )
+        checkpoint.update({
+            "population": next_population, "capacities": checkpoint["capacities"],
+            "rng_state": rng.getstate(), "next_id": next_id,
+            "next_generation": generation + 1, "previous_neutral_het": previous_neutral,
+            "baseline_neutral_het": baseline_neutral, "neutral_het_history": neutral_history,
+            "neutral_het_history_by_deme": neutral_history_by_deme,
+            "species_labels": sorted(current_species), "runtime": runtime,
+            "kinship": kinship, "code_version": CODE_VERSION,
+            "individual_schema_version": INDIVIDUAL_SCHEMA_VERSION,
+            "output_offsets": _offsets(run_dir),
+        })
+        _atomic_checkpoint(run_dir / "checkpoint.pkl", checkpoint)
+        population = next_population
+
+
+def _next_identifier(checkpoint: dict[str, Any]) -> str:
+    value = checkpoint["next_id"]
+    checkpoint["next_id"] = value + 1
+    return f"i{value:09d}"
+
+
+def _next_species_identifier(checkpoint_or_counter: dict[str, Any] | list[int]) -> str:
+    if isinstance(checkpoint_or_counter, list):
+        return next_species_identifier(checkpoint_or_counter)
+    counter = [int(checkpoint_or_counter.get("next_species_label", 0))]
+    label = next_species_identifier(counter)
+    checkpoint_or_counter["next_species_label"] = counter[0]
+    return label
