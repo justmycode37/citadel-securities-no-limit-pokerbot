@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import math
+import random
 import sys
 from pathlib import Path
 from typing import Any
@@ -27,15 +28,19 @@ from .benchmark import (BENCHMARK_TABLE_SIZE,
                         CHAMPION_PLAYOFF_STAGE3_DEAL_SETS,
                         CHAMPION_PLAYOFF_STAGE3_SESSION_HANDS,
                         CHAMPION_VALIDATION_SESSION_HANDS,
-                        DEFAULT_DEAL_SETS, run_benchmark,
+                        DEFAULT_DEAL_SETS, MIN_CI_SESSIONS,
+                        _summary as _benchmark_summary, run_benchmark,
                         run_mixed_table_benchmark)
 from .policy import STRATEGY_GENES
+from .unseen import unseen_panel
 
 MIN_SHORTLIST_HANDS = 600
 MAX_HELD_OUT_FOSSILS = 12
 DEFAULT_CHAMPION_POOL_SIZE = 24
 DEFAULT_CHAMPION_SHORTLIST = 3
 CHAMPION_GENERATION_BIN_SIZE = 25
+UNSEEN_RANKING_GROUP_CAP_BB_PER_100 = 500.0
+STAGE2_GAP_CAVEAT = "exploratory (same deals that selected the leader; optimistic)"
 
 
 def _load_json(path: str | Path) -> Any:
@@ -781,6 +786,559 @@ def _playoff_metric_table(rows: list[dict[str, Any]],
     return table
 
 
+def _panel_members(panel: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    members = []
+    for spec in panel:
+        if spec.get("kind") == "lineup":
+            members.extend(spec.get("opponents", ()))
+        else:
+            members.append(spec)
+    return members
+
+
+def _policy_identity_hash(spec: dict[str, Any]) -> str:
+    kind = spec.get("kind")
+    if kind == "genome":
+        identity = {"kind": "genome", "genome_hash": _phenotype_hash(
+            spec["phenotype"], float(spec.get("load_noise", 0.0)))}
+    elif kind == "baseline":
+        identity = {"kind": "baseline", "name": str(spec.get("name", ""))}
+    elif kind == "unseen":
+        identity = {"kind": "unseen", "family": str(spec.get("family", "")),
+                    "version": str(spec.get("policy_version", "")),
+                    "seed": int(spec.get("policy_seed", 0))}
+    elif kind == "saved_bot":
+        identity = {"kind": "saved_bot", "version": str(spec.get("policy_version", ""))}
+    else:
+        raise ValueError(f"unsupported panel member kind for identity: {kind!r}")
+    canonical = json.dumps(identity, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _assert_unseen_panel_disjoint(unseen: list[dict[str, Any]],
+                                  training: list[dict[str, Any]]) -> None:
+    """Reject any unseen policy identity or genome already present in training."""
+    unseen_members = _panel_members(unseen)
+    training_members = _panel_members(training)
+    training_identities = {_policy_identity_hash(spec) for spec in training_members}
+    unseen_identities = {_policy_identity_hash(spec) for spec in unseen_members}
+    training_genomes = {
+        _phenotype_hash(spec["phenotype"], float(spec.get("load_noise", 0.0)))
+        for spec in training_members if spec.get("kind") == "genome"
+    }
+    unseen_genomes = {
+        _phenotype_hash(spec["phenotype"], float(spec.get("load_noise", 0.0)))
+        for spec in unseen_members if spec.get("kind") == "genome"
+    }
+    training_labels = {
+        str(spec.get(key, "")).strip().casefold()
+        for spec in training_members
+        for key in ("name", "family", "id", "benchmark_group")
+        if str(spec.get(key, "")).strip()
+    }
+    unseen_labels = {
+        str(spec.get(key, "")).strip().casefold()
+        for spec in unseen_members
+        for key in ("name", "family", "id", "benchmark_group")
+        if str(spec.get(key, "")).strip()
+    }
+    registered_baselines = {name.casefold() for name in BASELINE_NAMES}
+    unseen_families = {str(spec.get("family", "")).casefold()
+                       for spec in unseen_members if spec.get("kind") == "unseen"}
+    if unseen_families & registered_baselines:
+        raise ValueError("unseen policy family is registered in the training baseline zoo")
+    if unseen_identities & training_identities:
+        raise ValueError("unseen panel identity collides with a training-panel member")
+    if unseen_genomes & training_genomes:
+        raise ValueError("unseen panel genome hash collides with a training-panel genome")
+    if unseen_labels & training_labels:
+        raise ValueError("unseen panel policy name collides with a training-panel member")
+
+
+def _read_training_founders(directory: Path, label: str,
+                            reasons: list[str]) -> list[dict[str, Any]]:
+    """Read a founder pool while retaining failures for the provenance report."""
+    if not directory.is_dir():
+        reasons.append(f"run {label} founder pool is missing or unreadable: {directory}")
+        return []
+    try:
+        paths = sorted(directory.glob("*.json"))
+    except OSError as exc:
+        reasons.append(f"run {label} founder pool cannot be listed ({directory}): {exc}")
+        return []
+    if not paths:
+        reasons.append(f"run {label} founder pool has no readable JSON files: {directory}")
+        return []
+    records = []
+    for path in paths:
+        try:
+            data = _load_json(path)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            reasons.append(f"run {label} founder file cannot be read ({path}): {exc}")
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("founders"), list):
+            reasons.append(f"run {label} founder file has no founders list: {path}")
+            continue
+        for index, founder in enumerate(data["founders"]):
+            if not isinstance(founder, dict) or _phenotype_from_record(founder) is None:
+                reasons.append(f"run {label} founder record is incomplete: {path} founders[{index}]")
+                continue
+            records.append(founder)
+    if not records:
+        reasons.append(f"run {label} founder pool contains no readable founder phenotypes: {directory}")
+    return records
+
+
+def _training_panel_members(run_paths: list[Path], common: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str], bool, list[str]]:
+    """Collect known members that may enter either run's training panel.
+
+    Training ecology draws baselines from its configured zoo, founders from
+    the run's configured founder directory, and eligible fossils from the
+    complete fossil archive. Checking all persisted fossils is conservative:
+    it covers each age-filtered sample the ecology can select.
+    """
+    members = [dict(spec) for spec in common]
+    sources = ["playoff common baseline/founder panel"]
+    provenance_reasons: list[str] = []
+    for label, run_path in zip(("A", "B"), run_paths):
+        metadata_path = run_path / "run.json"
+        metadata: dict[str, Any] | None = None
+        if not metadata_path.is_file():
+            provenance_reasons.append(f"run {label} run.json is missing: {metadata_path}")
+        else:
+            try:
+                value = _load_json(metadata_path)
+                if isinstance(value, dict):
+                    metadata = value
+                else:
+                    provenance_reasons.append(f"run {label} run.json is not an object: {metadata_path}")
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                provenance_reasons.append(f"run {label} run.json cannot be read ({metadata_path}): {exc}")
+        config = metadata.get("config") if metadata is not None else None
+        if not isinstance(config, dict):
+            provenance_reasons.append(f"run {label} run.json has no persisted training config")
+            config = {}
+        ecology = config.get("ecology")
+        if not isinstance(ecology, dict) or "baseline_zoo" not in ecology:
+            provenance_reasons.append(f"run {label} persisted training config has no ecology.baseline_zoo")
+            baseline_names = []
+        else:
+            baseline_names = ecology.get("baseline_zoo")
+            if not isinstance(baseline_names, list):
+                provenance_reasons.append(f"run {label} ecology.baseline_zoo is not a list")
+                baseline_names = []
+        for name in baseline_names:
+            if isinstance(name, str):
+                members.append({"kind": "baseline", "id": f"run-{label}-baseline:{name}",
+                                "name": name})
+            else:
+                provenance_reasons.append(f"run {label} ecology.baseline_zoo contains a non-string entry")
+        founder_cfg = config.get("founders", {})
+        if not isinstance(founder_cfg, dict):
+            provenance_reasons.append(f"run {label} persisted founders config is not an object")
+            founder_cfg = {}
+        directory_value = founder_cfg.get("directory")
+        if directory_value is not None and not isinstance(directory_value, str):
+            provenance_reasons.append(f"run {label} founders.directory is not a path string")
+        if isinstance(directory_value, str) and directory_value.strip():
+            founder_dir = Path(directory_value).expanduser()
+            if not founder_dir.is_absolute():
+                nearby = run_path / founder_dir
+                founder_dir = nearby if nearby.exists() else founder_dir.resolve()
+        else:
+            founder_dir = Path(__file__).with_name("founders")
+        for index, founder in enumerate(_read_training_founders(founder_dir, label,
+                                                                 provenance_reasons)):
+            phenotype = _phenotype_from_record(founder)
+            if phenotype is None:
+                continue
+            members.append({
+                "kind": "genome", "id": f"run-{label}-founder:{index}",
+                "name": str(founder.get("name", f"founder-{index}")),
+                "phenotype": _strategy_phenotype(phenotype),
+                "load_noise": float(founder.get("load_noise", 0.0)),
+            })
+        sources.append(f"run {label} founder directory {founder_dir}")
+        fossil_path = run_path / "fossils.jsonl"
+        if fossil_path.is_file():
+            try:
+                fossil_records = _fossil_records(run_path)
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                fossil_records = []
+                provenance_reasons.append(f"run {label} fossil archive cannot be read ({fossil_path}): {exc}")
+            for index, record in enumerate(fossil_records):
+                phenotype = _phenotype_from_record(record)
+                if phenotype is None:
+                    continue
+                members.append({
+                    "kind": "genome", "id": f"run-{label}-fossil:{record.get('id', index)}",
+                    "name": str(record.get("name", record.get("id", f"fossil-{index}"))),
+                    "phenotype": _strategy_phenotype(phenotype),
+                    "load_noise": float(record.get("load_noise", 0.0)),
+                })
+            sources.append(f"run {label} complete fossil archive")
+    return members, sources, not provenance_reasons, provenance_reasons
+
+
+def _behaviour_probe_holes() -> tuple[tuple[int, int], ...]:
+    """One canonical suited and offsuit representative for every hand class."""
+    holes = []
+    for high in range(12, -1, -1):
+        holes.append((high, 13 + high))
+        for low in range(high):
+            holes.append((high, low))
+            holes.append((high, 13 + low))
+    return tuple(holes)
+
+
+def _behaviour_probe_observation(hole: tuple[int, int], position: str,
+                                 facing_raise: bool, stack_bb: float,
+                                 probe_index: int) -> dict[str, Any]:
+    table_positions = ("UTG", "MP", "CO", "BTN", "SB", "BB")
+    hero_seat = table_positions.index(position)
+    hero_id = "probe-hero"
+    contributions = [0.0] * len(table_positions)
+    contributions[table_positions.index("SB")] = 0.5
+    contributions[table_positions.index("BB")] = 1.0
+    raiser_seat = (hero_seat + 1) % len(table_positions)
+    if facing_raise:
+        contributions[raiser_seat] = 3.0
+        current_bet = 3.0
+        last_bet_size = 2.0
+        action_history = [{
+            "street": "preflop", "seat_id": f"probe-seat-{raiser_seat}",
+            "position": table_positions[raiser_seat], "action": "raise",
+            "current_bet": 3.0, "paid": 3.0,
+        }]
+    else:
+        current_bet = 1.0
+        last_bet_size = 1.0
+        action_history = []
+    hero_contribution = contributions[hero_seat]
+    players = [{
+        "id": hero_id if seat == hero_seat else f"probe-seat-{seat}",
+        "position": table_positions[seat], "stack": max(0.0, stack_bb - amount),
+        "stack_start": stack_bb, "in_hand": True, "all_in": False,
+        "contribution": amount, "round_contribution": amount,
+    } for seat, amount in enumerate(contributions)]
+    if not facing_raise:
+        action_history = []
+    return {
+        "seat": hero_seat, "seat_id": hero_id, "table_size": 6,
+        "position": position, "street": "preflop", "hole": hole, "board": (),
+        "pot": sum(contributions), "call_amount": max(0.0, current_bet - hero_contribution),
+        "stack": max(0.0, stack_bb - hero_contribution), "stack_start": stack_bb,
+        "round_contribution": hero_contribution,
+        "total_contribution": hero_contribution, "current_bet": current_bet,
+        "min_raise_to": current_bet + last_bet_size,
+        "max_raise_to": hero_contribution + max(0.0, stack_bb - hero_contribution),
+        "min_raise_size": last_bet_size, "last_bet_size": last_bet_size,
+        "can_raise": stack_bb - hero_contribution > current_bet - hero_contribution,
+        "players": players, "active_opponents": 5, "players_to_act": 5,
+        "action_history": action_history,
+        "preflop_aggressor_id": (f"probe-seat-{raiser_seat}" if facing_raise else None),
+        "opponent_stats": {}, "rng": random.Random(f"evopoker-behavior-probe-v1:{probe_index}"),
+    }
+
+
+def _behaviour_fingerprint(policy_spec: dict[str, Any], stack_bb: float) -> dict[str, float]:
+    policy = _build_policy(policy_spec)
+    holes = _behaviour_probe_holes()
+    positions = ("UTG", "MP", "CO", "BTN", "SB", "BB")
+    opportunities = vpip = pfr = open_limp = open_limp_opportunities = 0
+    probe_index = 0
+    aggressive = {"raise", "bet", "all_in", "jam"}
+    for hole in holes:
+        for position in positions:
+            for facing_raise in (False, True):
+                observation = _behaviour_probe_observation(
+                    hole, position, facing_raise, stack_bb, probe_index)
+                decision = policy.decide(observation)
+                action = str(decision.get("action", "fold"))
+                opportunities += 1
+                entered = action in aggressive or action == "call"
+                vpip += int(entered)
+                pfr += int(action in aggressive)
+                if not facing_raise and observation["call_amount"] > 0.0:
+                    open_limp_opportunities += 1
+                    open_limp += int(action == "call")
+                probe_index += 1
+    return {
+        "vpip": vpip / opportunities if opportunities else 0.0,
+        "pfr": pfr / opportunities if opportunities else 0.0,
+        "open_limp_rate": (open_limp / open_limp_opportunities
+                            if open_limp_opportunities else 0.0),
+    }
+
+
+def _behavioural_fingerprints(unseen: list[dict[str, Any]],
+                              training_members: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compare unseen group action rates with the training baseline zoo."""
+    baseline_specs = {}
+    for spec in training_members:
+        name = str(spec.get("name", ""))
+        if spec.get("kind") == "baseline" and name in BASELINE_NAMES:
+            baseline_specs.setdefault(name, {"kind": "baseline", "name": name, "id": f"probe:{name}"})
+    baseline_rows = [{
+        "name": name, "stack_bb": stack_bb,
+        "fingerprint": _behaviour_fingerprint(spec, stack_bb),
+    } for name, spec in sorted(baseline_specs.items()) for stack_bb in (100.0, 40.0)]
+    cache: dict[tuple[str, str, float], dict[str, float]] = {}
+
+    def fingerprint(spec: dict[str, Any], stack_bb: float) -> dict[str, float]:
+        cache_key = (str(spec.get("kind")), str(spec.get("id", spec.get("name", ""))), stack_bb)
+        if cache_key not in cache:
+            cache[cache_key] = _behaviour_fingerprint(spec, stack_bb)
+        return cache[cache_key]
+
+    unseen_rows = []
+    for group_spec in unseen:
+        group_name = str(group_spec.get("benchmark_group", group_spec.get("name", "unseen")))
+        stack_bb = float(group_spec.get("stack_bb", 100.0))
+        member_specs = (group_spec.get("opponents", ())
+                        if group_spec.get("kind") == "lineup" else (group_spec,))
+        member_values = [fingerprint(member, stack_bb) for member in member_specs]
+        if not member_values:
+            continue
+        profile = {
+            key: sum(row[key] for row in member_values) / len(member_values)
+            for key in ("vpip", "pfr", "open_limp_rate")
+        }
+        distances = []
+        for baseline_row in baseline_rows:
+            if float(baseline_row["stack_bb"]) != stack_bb:
+                continue
+            name = baseline_row["name"]
+            baseline = baseline_row["fingerprint"]
+            distance = math.sqrt(sum((profile[key] - baseline[key]) ** 2
+                                     for key in profile))
+            distances.append((distance, name))
+        nearest_distance, nearest_name = min(distances) if distances else (None, None)
+        unseen_rows.append({
+            "group": group_name,
+            "fingerprint": profile,
+            "member_fingerprints": [
+                {"name": str(member.get("name", member.get("id", "member"))),
+                 "fingerprint": value}
+                for member, value in zip(member_specs, member_values)
+            ] if group_spec.get("kind") == "lineup" else [],
+            "nearest_training_baseline": nearest_name,
+            "nearest_baseline_stack_bb": stack_bb if nearest_name is not None else None,
+            "nearest_baseline_euclidean_distance": nearest_distance,
+        })
+    return {
+        "probe_set": {
+            "version": "evopoker-preflop-behaviour-probe-v1",
+            "starting_hand_classes": len(_behaviour_probe_holes()),
+            "positions": ["UTG", "MP", "CO", "BTN", "SB", "BB"],
+            "contexts": ["unopened", "facing_raise"],
+            "decisions_per_policy": len(_behaviour_probe_holes()) * 6 * 2,
+            "fingerprints": "VPIP, PFR, and open-limp rate (call frequency when unopened with a price)",
+            "distance": "Euclidean distance across VPIP, PFR, and open_limp_rate",
+        },
+        "training_baselines": baseline_rows,
+        "unseen_groups": unseen_rows,
+    }
+
+
+def _rank_panel_session_results(benchmark: dict[str, Any], panel: str) -> list[dict[str, Any]]:
+    if panel not in {"unseen", "common", "both"}:
+        raise ValueError("rank panel must be unseen, common, or both")
+    results = []
+    for session in benchmark.get("session_results", []):
+        group_values = session.get("by_opponent_group", {})
+        common = [float(value) for group, value in group_values.items()
+                  if group.startswith("common /")]
+        unseen = [float(value) for group, value in group_values.items()
+                  if group.startswith("unseen /")]
+        if panel in {"common", "both"} and not common:
+            raise ValueError("ranking requires common-panel session results")
+        if panel in {"unseen", "both"} and not unseen:
+            raise ValueError("ranking requires unseen-panel session results")
+        common_mean = sum(common) / len(common) if common else None
+        unseen_mean = sum(unseen) / len(unseen) if unseen else None
+        unseen_ranking_mean = (sum(max(-UNSEEN_RANKING_GROUP_CAP_BB_PER_100,
+                                        min(UNSEEN_RANKING_GROUP_CAP_BB_PER_100, value))
+                                    for value in unseen) / len(unseen)
+                                if unseen else None)
+        if panel == "common":
+            score = common_mean
+        elif panel == "unseen":
+            score = unseen_ranking_mean
+        else:
+            score = (float(common_mean) + float(unseen_ranking_mean)) / 2.0
+        results.append({
+            "start_deal": int(session["start_deal"]),
+            "deal_count": int(session["deal_count"]),
+            "bb_per_100": float(score),
+            "common_bb_per_100": common_mean,
+            "unseen_bb_per_100": unseen_mean,
+            "unseen_ranking_bb_per_100": unseen_ranking_mean,
+        })
+    if not results:
+        raise ValueError("ranking requires benchmark session-level results")
+    return results
+
+
+def _summarize_session_scores(values: list[tuple[float, int]]) -> dict[str, Any]:
+    deal_count = sum(max(1, int(weight)) for _value, weight in values)
+    return _benchmark_summary([
+        (float(value) / 100.0, max(1, int(weight))) for value, weight in values
+    ], deal_count)
+
+
+def _rank_panel_summary(benchmark: dict[str, Any], panel: str) -> dict[str, Any]:
+    sessions = _rank_panel_session_results(benchmark, panel)
+    summary = _summarize_session_scores([
+        (session["bb_per_100"], session["deal_count"]) for session in sessions
+    ])
+    result = {**summary, "rank_panel": panel, "session_results": sessions}
+    if panel in {"unseen", "both"}:
+        result["group_standard_errors_bb_per_100"] = _rank_panel_group_standard_errors(benchmark)
+    return result
+
+
+def _rank_panel_group_standard_errors(benchmark: dict[str, Any]) -> dict[str, float | None]:
+    """Return weighted session-level standard errors for raw unseen group values."""
+    grouped: dict[str, list[tuple[float, int]]] = {}
+    for session in benchmark.get("session_results", []):
+        deals = max(1, int(session.get("deal_count", 1)))
+        for group, value in session.get("by_opponent_group", {}).items():
+            if group.startswith("unseen /"):
+                grouped.setdefault(group, []).append((float(value), deals))
+    standard_errors: dict[str, float | None] = {}
+    for group, samples in sorted(grouped.items()):
+        count = len(samples)
+        if count < 2:
+            standard_errors[group] = None
+            continue
+        total_weight = sum(weight for _value, weight in samples)
+        mean = sum(value * weight for value, weight in samples) / total_weight
+        residuals = sum((weight * (value - mean)) ** 2 for value, weight in samples)
+        standard_errors[group] = math.sqrt(
+            count / (count - 1) * residuals / total_weight**2)
+    return standard_errors
+
+
+_T_CRITICAL_95_DF_1_TO_30 = {
+    1: math.inf, 2: 4.302653, 3: 3.182446, 4: 2.776445, 5: 2.570582,
+    6: 2.446912, 7: 2.364624, 8: 2.306004, 9: 2.262157, 10: 2.228139,
+    11: 2.200985, 12: 2.178813, 13: 2.160369, 14: 2.144787, 15: 2.131450,
+    16: 2.119905, 17: 2.109816, 18: 2.100922, 19: 2.093024, 20: 2.085963,
+    21: 2.079614, 22: 2.073873, 23: 2.068658, 24: 2.063899, 25: 2.059539,
+    26: 2.055529, 27: 2.051831, 28: 2.048407, 29: 2.045230, 30: 2.042272,
+}
+
+
+def _student_t_critical_95(degrees_of_freedom: int) -> float:
+    """Two-sided 95% Student-t quantile, table values plus Cornish-Fisher tail."""
+    df = min(200, max(1, int(degrees_of_freedom)))
+    if df <= 30:
+        return _T_CRITICAL_95_DF_1_TO_30[df]
+    z = 1.959963984540054
+    inverse = 1.0 / df
+    z2 = z * z
+    return (z
+            + (z * z2 + z) * inverse / 4.0
+            + (5.0 * z * z2 * z2 + 16.0 * z * z2 + 3.0 * z) * inverse**2 / 96.0
+            + (3.0 * z * z2**3 + 19.0 * z * z2**2
+               + 17.0 * z * z2 - 15.0 * z) * inverse**3 / 384.0)
+
+
+def _paired_difference_ci(differences: list[float],
+                          weights: list[int] | None = None) -> dict[str, Any]:
+    """Student-t 95% interval over independent session-level paired gaps."""
+    if not differences:
+        raise ValueError("paired difference CI requires at least one session")
+    values = [float(value) for value in differences]
+    count = len(values)
+    session_weights = ([1] * count if weights is None
+                       else [max(1, int(weight)) for weight in weights])
+    if len(session_weights) != count:
+        raise ValueError("paired difference weights must match the session count")
+    total_weight = sum(session_weights)
+    mean = sum(value * weight for value, weight in zip(values, session_weights)) / total_weight
+    if count >= MIN_CI_SESSIONS:
+        weighted_residuals = sum((weight * (value - mean)) ** 2
+                                 for value, weight in zip(values, session_weights))
+        standard_error = (count / (count - 1) * weighted_residuals / total_weight**2) ** 0.5
+        critical_value = _student_t_critical_95(count - 1)
+        ci95 = critical_value * standard_error
+        lower = mean - ci95
+        upper = mean + ci95
+        includes_zero = lower <= 0.0 <= upper
+        status = "estimated"
+    else:
+        standard_error = critical_value = ci95 = lower = upper = None
+        includes_zero = None
+        status = f"unavailable_fewer_than_{MIN_CI_SESSIONS}_sessions"
+    return {
+        "mean_bb_per_100": mean, "ci95": ci95,
+        "ci95_lower": lower, "ci95_upper": upper,
+        "standard_error_bb_per_100": standard_error,
+        "t_critical_95": critical_value,
+        "sessions": count, "ci95_status": status,
+        "ci_includes_zero": includes_zero,
+        "leader_ahead_on_these_deals": mean > 0.0,
+    }
+
+
+def _paired_rank_gap(leader: dict[str, Any], challenger: dict[str, Any],
+                     panel: str) -> dict[str, Any]:
+    leader_sessions = _rank_panel_session_results(leader["benchmark"], panel)
+    challenger_sessions = _rank_panel_session_results(challenger["benchmark"], panel)
+    if leader["benchmark"].get("seed_domain") != challenger["benchmark"].get("seed_domain"):
+        raise ValueError("paired stage-two finalists must use the same deal seed domain")
+    leader_keys = [(row["start_deal"], row["deal_count"]) for row in leader_sessions]
+    challenger_keys = [(row["start_deal"], row["deal_count"]) for row in challenger_sessions]
+    if leader_keys != challenger_keys:
+        raise ValueError("paired stage-two finalists do not share identical deal sessions")
+    differences = [left["bb_per_100"] - right["bb_per_100"]
+                   for left, right in zip(leader_sessions, challenger_sessions)]
+    weights = [left["deal_count"] for left in leader_sessions]
+    summary = _paired_difference_ci(differences, weights)
+    return {
+        "leader_id": leader["id"], "leader_name": leader["name"],
+        "challenger_id": challenger["id"], "challenger_name": challenger["name"],
+        "rank_panel": panel, **summary,
+        "interpretation": "leader ahead on these deals" if summary["leader_ahead_on_these_deals"]
+        else "leader behind on these deals",
+        "status": STAGE2_GAP_CAVEAT,
+        "session_results": [{
+            "start_deal": left["start_deal"], "deal_count": left["deal_count"],
+            "leader_bb_per_100": left["bb_per_100"],
+            "challenger_bb_per_100": right["bb_per_100"],
+            "difference_bb_per_100": difference,
+        } for left, right, difference in zip(leader_sessions, challenger_sessions, differences)],
+    }
+
+
+def _filtered_panel_benchmark(benchmark: dict[str, Any], prefix: str,
+                              panel_metric: dict[str, Any]) -> dict[str, Any]:
+    """Keep the standard benchmark result shape for a reported panel diagnostic."""
+    groups = {name: metric for name, metric in benchmark.get("by_opponent_group", {}).items()
+              if name.startswith(prefix)}
+    sessions = [{
+        "start_deal": row["start_deal"], "deal_count": row["deal_count"],
+        "by_opponent_group": {
+            name: value for name, value in row.get("by_opponent_group", {}).items()
+            if name.startswith(prefix)
+        },
+    } for row in benchmark.get("session_results", [])]
+    return {
+        **benchmark,
+        "bb_per_100": panel_metric["bb_per_100"],
+        "ci95": panel_metric["ci95"],
+        "deals": panel_metric["deals"],
+        "sessions": panel_metric["sessions"],
+        "win_rate": panel_metric["win_rate"],
+        "ci95_status": panel_metric["ci95_status"],
+        "by_opponent_group": groups,
+        "session_results": sessions,
+        "rank_panel": panel_metric["rank_panel"],
+    }
+
+
 def _run_champion_playoff(args: argparse.Namespace) -> int:
     run_paths = [Path(value).expanduser().resolve() for value in args.runs]
     if not all(path.is_dir() for path in run_paths):
@@ -813,22 +1371,64 @@ def _run_champion_playoff(args: argparse.Namespace) -> int:
          "benchmark_group": f"common / baseline zoo / {name}"}
         for name in BASELINE_NAMES
     ]
-    founders = _load_founders(args.founders_dir)
+    playoff_founder_dir = Path(args.founders_dir).expanduser().resolve()
+    common_founder_provenance_reasons: list[str] = []
+    founder_records = _read_training_founders(
+        playoff_founder_dir, "playoff common", common_founder_provenance_reasons)
+    founders = []
+    for founder_index, founder in enumerate(founder_records, 1):
+        phenotype = _phenotype_from_record(founder)
+        if phenotype is None:
+            continue
+        name = str(founder.get("name", f"founder-{founder_index}"))
+        founders.append({
+            "kind": "genome", "id": f"founder:{name}", "name": name,
+            "phenotype": _strategy_phenotype(phenotype),
+            "load_noise": float(founder.get("load_noise", 0.0)),
+        })
     for founder_index, founder in enumerate(founders, 1):
         founder["benchmark_group"] = (
             f"common / LLM founder / {founder['name']} [{founder_index}]")
     common_opponents = baseline_opponents + founders
     if not common_opponents:
         raise ValueError("no common baseline or founder opponents found")
+    if args.rank_panel not in {"unseen", "common", "both"}:
+        raise ValueError("--rank-panel must be unseen, common, or both")
+    unseen_opponents, unseen_provenance = unseen_panel()
+    training_members, training_sources, provenance_complete, provenance_reasons = (
+        _training_panel_members(run_paths, common_opponents))
+    if common_founder_provenance_reasons:
+        provenance_complete = False
+        provenance_reasons = common_founder_provenance_reasons + provenance_reasons
+    training_sources.append(f"playoff common founder directory {playoff_founder_dir}")
+    _assert_unseen_panel_disjoint(unseen_opponents, training_members)
+    unseen_provenance["identity_disjoint_from_training_panel"] = True
+    unseen_provenance["provenance_complete"] = provenance_complete
+    unseen_provenance["provenance_incomplete_reasons"] = provenance_reasons
+    unseen_provenance["disjoint_check"] = (
+        "policy identity hashes, genome hashes, registered baseline names, and policy labels")
+    unseen_provenance["training_panel_sources"] = training_sources
+    unseen_provenance["training_panel_member_count_checked"] = len(training_members)
+    unseen_provenance["behavioural_fingerprints"] = _behavioural_fingerprints(
+        unseen_opponents, training_members)
+    ranking_opponents = common_opponents + unseen_opponents
+    stage1_opponents = {
+        "common": common_opponents,
+        "unseen": unseen_opponents,
+        "both": ranking_opponents,
+    }[args.rank_panel]
 
     stage1_rows = []
     for candidate in candidates:
         result = run_benchmark(
-            candidate, common_opponents, args.stage1_deal_sets,
+            candidate, stage1_opponents, args.stage1_deal_sets,
             "playoff-stage1-v1", args.workers,
             session_hands=args.stage1_session_hands)
-        stage1_rows.append({**candidate, "benchmark": result})
-    stage1_rows.sort(key=lambda row: (-float(row["benchmark"]["bb_per_100"]), row["id"]))
+        rank_metric = _rank_panel_summary(result, args.rank_panel)
+        stage1_rows.append({**candidate, "benchmark": result,
+                            "panel_metrics": {args.rank_panel: rank_metric},
+                            "rank_metric": rank_metric})
+    stage1_rows.sort(key=lambda row: (-float(row["rank_metric"]["bb_per_100"]), row["id"]))
     for rank, row in enumerate(stage1_rows, 1):
         row["stage1_rank"] = rank
 
@@ -838,21 +1438,31 @@ def _run_champion_playoff(args: argparse.Namespace) -> int:
         candidate = {key: row[key] for key in (
             "kind", "id", "name", "phenotype", "load_noise")}
         result = run_benchmark(
-            candidate, common_opponents, args.stage2_deal_sets,
+            candidate, ranking_opponents, args.stage2_deal_sets,
             "playoff-stage2-v1", args.workers,
             session_hands=args.stage2_session_hands)
+        panels = {name: _rank_panel_summary(result, name)
+                  for name in ("common", "unseen", "both")}
         stage2_rows.append({key: value for key, value in row.items()
-                            if key != "benchmark"} | {"benchmark": result})
-    stage2_rows.sort(key=lambda row: (-float(row["benchmark"]["bb_per_100"]), row["id"]))
+                            if key != "benchmark"} | {
+                                "benchmark": result,
+                                "panel_metrics": panels,
+                                "rank_metric": panels[args.rank_panel],
+                            })
+    stage2_rows.sort(key=lambda row: (-float(row["rank_metric"]["bb_per_100"]), row["id"]))
     for rank, row in enumerate(stage2_rows, 1):
         row["stage2_rank"] = rank
     winner = stage2_rows[0]
+    stage2_paired_gaps = [
+        _paired_rank_gap(winner, challenger, args.rank_panel)
+        for challenger in stage2_rows[1:4]
+    ]
     winner_candidate = {key: winner[key] for key in (
         "kind", "id", "name", "phenotype", "load_noise")}
 
     opposite_run = (run_paths[1] if winner["source_run_label"] == "A" else run_paths[0])
-    provenance = "held-out / opposite-run" if held_out_verified else "unverified held-out / opposite-run"
-    opposite_fossils = _load_fossils(opposite_run, provenance=provenance,
+    heldout_provenance = "held-out / opposite-run" if held_out_verified else "unverified held-out / opposite-run"
+    opposite_fossils = _load_fossils(opposite_run, provenance=heldout_provenance,
                                      limit=MAX_HELD_OUT_FOSSILS)
     if not opposite_fossils:
         raise ValueError(f"no usable opposite-run fossils found in {opposite_run}")
@@ -863,10 +1473,17 @@ def _run_champion_playoff(args: argparse.Namespace) -> int:
     if any(name not in BASELINE_NAMES for name in ("tag", "lag", "maniac", "limp-punisher")):
         raise ValueError("aggressive mixed table baseline is not registered")
 
-    stage3_common = run_benchmark(
-        winner_candidate, common_opponents, args.stage3_deal_sets,
+    stage3_evaluation = run_benchmark(
+        winner_candidate, ranking_opponents, args.stage3_deal_sets,
         "playoff-stage3-v1", args.workers,
         session_hands=args.stage3_session_hands)
+    stage3_panels = {name: _rank_panel_summary(stage3_evaluation, name)
+                     for name in ("common", "unseen", "both")}
+    stage3_rank_metric = stage3_panels[args.rank_panel]
+    stage3_common_diagnostic = _filtered_panel_benchmark(
+        stage3_evaluation, "common /", stage3_panels["common"])
+    stage3_unseen_diagnostic = _filtered_panel_benchmark(
+        stage3_evaluation, "unseen /", stage3_panels["unseen"])
     stage3_heldout = run_benchmark(
         winner_candidate, opposite_fossils, args.stage3_deal_sets,
         "playoff-stage3-v1", args.workers,
@@ -876,18 +1493,27 @@ def _run_champion_playoff(args: argparse.Namespace) -> int:
         "playoff-stage3-v1", args.workers,
         session_hands=args.stage3_session_hands)
 
-    common_group_count = len(stage3_common.get("by_opponent_group", {}))
+    stage3_group_names = stage3_evaluation.get("by_opponent_group", {})
+    common_group_count = sum(group.startswith("common /") for group in stage3_group_names)
+    unseen_group_count = sum(group.startswith("unseen /") for group in stage3_group_names)
     heldout_group_count = len(stage3_heldout.get("by_opponent_group", {}))
     baseline_group_count = sum(group.startswith("common / baseline zoo /")
-                               for group in stage3_common.get("by_opponent_group", {}))
+                               for group in stage3_group_names)
     founder_group_count = sum(group.startswith("common / LLM founder /")
-                              for group in stage3_common.get("by_opponent_group", {}))
+                              for group in stage3_group_names)
     table_hands = {
-        "stage1_common_panel": len(candidates) * args.stage1_deal_sets
-                              * BENCHMARK_TABLE_SIZE * common_group_count,
+        "stage1_common_panel": (len(candidates) * args.stage1_deal_sets
+                                * BENCHMARK_TABLE_SIZE * common_group_count
+                                if args.rank_panel in {"common", "both"} else 0),
+        "stage1_unseen_panel": (len(candidates) * args.stage1_deal_sets
+                                * BENCHMARK_TABLE_SIZE * unseen_group_count
+                                if args.rank_panel in {"unseen", "both"} else 0),
         "stage2_common_panel": len(stage2_rows) * args.stage2_deal_sets
                               * BENCHMARK_TABLE_SIZE * common_group_count,
+        "stage2_unseen_panel": len(stage2_rows) * args.stage2_deal_sets
+                              * BENCHMARK_TABLE_SIZE * unseen_group_count,
         "stage3_common_panel": args.stage3_deal_sets * BENCHMARK_TABLE_SIZE * common_group_count,
+        "stage3_unseen_panel": args.stage3_deal_sets * BENCHMARK_TABLE_SIZE * unseen_group_count,
         "stage3_opposite_run_fossils": args.stage3_deal_sets * BENCHMARK_TABLE_SIZE * heldout_group_count,
         "stage3_aggressive_mixed_table": args.stage3_deal_sets
                                          * (len(aggressive_opponents) + 1),
@@ -904,16 +1530,32 @@ def _run_champion_playoff(args: argparse.Namespace) -> int:
         "generation", "generation_bin_start", "era", "phenotype_hash",
         "fitness_score", "fitness_score_source", "hands", "load_noise", "pool_reason")}
         for candidate in candidates]
+    rank_explanation = {
+        "both": ("equal-weight mean of the common-panel group mean and unseen-panel group mean; "
+                 "unseen groups are clipped to ±500 bb/100 for ranking"),
+        "common": "equal-weight mean across common baseline and founder groups",
+        "unseen": ("equal-weight mean across unseen policy-family and mixed-lineup groups; "
+                   "each unseen group is clipped to ±500 bb/100 for ranking"),
+    }[args.rank_panel]
     payload = {
         "mode": "two_run_staged_playoff",
         "runs": [{"label": label, "path": str(path), "pool_size": len(pool)}
                  for label, path, pool in zip(labels, run_paths, pools)],
         "held_out_provenance": "verified" if held_out_verified else "unverified",
+        "rank_panel": args.rank_panel,
+        "rank_panel_aggregation": rank_explanation,
+        "group_weighting": {
+            "default": "equal weight per opponent group within each panel",
+            "unseen_ranking_group_cap_bb_per_100": UNSEEN_RANKING_GROUP_CAP_BB_PER_100,
+            "raw_group_values_reported": True,
+        },
         "common_opponent_count": common_group_count,
         "common_baseline_count": baseline_group_count,
         "common_founder_count": founder_group_count,
+        "unseen_opponent_count": unseen_group_count,
         "opposite_run_fossil_count": heldout_group_count,
         "opposite_run_fossil_limit": MAX_HELD_OUT_FOSSILS,
+        "unseen_panel": unseen_provenance,
         "pool_size_per_run": args.pool_size,
         "candidate_count": len(candidates),
         "stage2_finalist_count": len(stage2_rows),
@@ -930,7 +1572,10 @@ def _run_champion_playoff(args: argparse.Namespace) -> int:
             "stage2": "playoff-stage2-v1",
             "stage3": "playoff-stage3-v1",
         },
-        "selection_method": "highest paired bb/100 among stage-two finalists against the common baseline/founder panel",
+        "selection_method": (
+            f"stage 1 screens under --rank-panel {args.rank_panel} using {rank_explanation}; "
+            f"stage 2 selects the highest bb/100 under --rank-panel {args.rank_panel}; "
+            "stage two uses shared deal sessions for every finalist"),
         "selected_id": winner["id"],
         "selected_name": winner["name"],
         "selected_run_label": winner["source_run_label"],
@@ -939,9 +1584,15 @@ def _run_champion_playoff(args: argparse.Namespace) -> int:
         "stage1_pool": pool_metadata,
         "stage1_table": stage1_rows,
         "stage2_table": stage2_rows,
+        "stage2_paired_gaps": stage2_paired_gaps,
         "stage3": {
             "candidate_id": winner["id"],
-            "common_baseline_founder": stage3_common,
+            "rank_panel": args.rank_panel,
+            "rank_metric": stage3_rank_metric,
+            "panel_metrics": stage3_panels,
+            "benchmark": stage3_evaluation,
+            "common_baseline_founder": stage3_common_diagnostic,
+            "unseen_policy_panel": stage3_unseen_diagnostic,
             "opposite_run_fossils": stage3_heldout,
             "aggressive_mixed_table": stage3_aggressive,
         },
@@ -953,21 +1604,74 @@ def _run_champion_playoff(args: argparse.Namespace) -> int:
     json_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n",
                          encoding="utf-8")
 
-    stage1_table = _playoff_metric_table(stage1_rows, "benchmark")
-    stage2_table = _playoff_metric_table(stage2_rows, "benchmark")
-    head_to_head = ["| Stage-two finalist | Common opponent | bb/100 | 95% CI | Win rate |",
-                    "|---|---|---:|---:|---:|"]
-    for row in stage2_rows:
-        for group, metric in row["benchmark"].get("by_opponent_group", {}).items():
-            ci = "unavailable" if metric.get("ci95") is None else f"±{metric['ci95']:.2f}"
-            head_to_head.append(
-                f"| {row['name']} (`{row['id']}`) | {group} | {metric['bb_per_100']:.2f} "
-                f"| {ci} | {metric['win_rate']:.1%} |")
-    final_common = ["| Common baseline/founder | bb/100 | 95% CI | Win rate |",
+    stage1_table = _playoff_metric_table(stage1_rows, "rank_metric")
+    stage2_table = _playoff_metric_table(stage2_rows, "rank_metric")
+
+    def matchup_table(rows: list[dict[str, Any]], prefix: str, title: str) -> list[str]:
+        show_standard_error = prefix.startswith("unseen /")
+        if show_standard_error:
+            table = [f"| Stage-two finalist | {title} opponent group | bb/100 | SE | 95% CI | Win rate |",
+                     "|---|---|---:|---:|---:|---:|"]
+        else:
+            table = [f"| Stage-two finalist | {title} opponent group | bb/100 | 95% CI | Win rate |",
+                     "|---|---|---:|---:|---:|"]
+        for row in rows:
+            for group, metric in row["benchmark"].get("by_opponent_group", {}).items():
+                if not group.startswith(prefix):
+                    continue
+                ci = "unavailable" if metric.get("ci95") is None else f"±{metric['ci95']:.2f}"
+                if show_standard_error:
+                    standard_error = row["panel_metrics"]["unseen"][
+                        "group_standard_errors_bb_per_100"].get(group)
+                    se_text = "unavailable" if standard_error is None else f"{standard_error:.2f}"
+                    table.append(f"| {row['name']} (`{row['id']}`) | {group} "
+                                 f"| {metric['bb_per_100']:.2f} | {se_text} | {ci} "
+                                 f"| {metric['win_rate']:.1%} |")
+                else:
+                    table.append(f"| {row['name']} (`{row['id']}`) | {group} "
+                                 f"| {metric['bb_per_100']:.2f} | {ci} | {metric['win_rate']:.1%} |")
+        return table
+
+    common_matchups = matchup_table(stage2_rows, "common /", "common panel")
+    unseen_matchups = matchup_table(stage2_rows, "unseen /", "unseen panel")
+    gap_table = ["| Leader minus finalist | Paired gap (bb/100) | 95% CI | Interpretation |",
+                 "|---|---:|---:|---|"]
+    for gap in stage2_paired_gaps:
+        if gap["ci95"] is None:
+            ci_text = "unavailable"
+            interpretation = ("leader ahead on these deals" if gap["leader_ahead_on_these_deals"]
+                              else "leader behind on these deals")
+        else:
+            ci_text = f"[{gap['ci95_lower']:.2f}, {gap['ci95_upper']:.2f}]"
+            lead = ("leader ahead on these deals" if gap["leader_ahead_on_these_deals"]
+                    else "leader behind on these deals")
+            interpretation = f"{lead}; 95% interval includes zero: {gap['ci_includes_zero']}"
+        gap_table.append(
+            f"| {gap['challenger_name']} (`{gap['challenger_id']}`) | "
+            f"{gap['mean_bb_per_100']:.2f} | {ci_text} | {interpretation} |")
+
+    def metric_line(label: str, metric: dict[str, Any]) -> str:
+        ci = "unavailable" if metric.get("ci95") is None else f"±{metric['ci95']:.2f}"
+        return (f"{label}: {metric['bb_per_100']:.2f} bb/100, 95% CI {ci}, "
+                f"win rate {metric['win_rate']:.1%}, {metric['sessions']} sessions.")
+
+    final_common = ["| Common baseline/founder group | bb/100 | 95% CI | Win rate |",
                     "|---|---:|---:|---:|"]
-    for group, metric in stage3_common.get("by_opponent_group", {}).items():
+    for group, metric in stage3_evaluation.get("by_opponent_group", {}).items():
+        if not group.startswith("common /"):
+            continue
         ci = "unavailable" if metric.get("ci95") is None else f"±{metric['ci95']:.2f}"
         final_common.append(f"| {group} | {metric['bb_per_100']:.2f} | {ci} "
+                            f"| {metric['win_rate']:.1%} |")
+    final_unseen = ["| Unseen family/lineup group | bb/100 | SE | 95% CI | Win rate |",
+                    "|---|---:|---:|---:|---:|"]
+    for group, metric in stage3_evaluation.get("by_opponent_group", {}).items():
+        if not group.startswith("unseen /"):
+            continue
+        ci = "unavailable" if metric.get("ci95") is None else f"±{metric['ci95']:.2f}"
+        standard_error = stage3_panels["unseen"]["group_standard_errors_bb_per_100"].get(group)
+        se_text = "unavailable" if standard_error is None else f"{standard_error:.2f}"
+        final_unseen.append(f"| {group} | {metric['bb_per_100']:.2f} | {se_text} | {ci} "
                             f"| {metric['win_rate']:.1%} |")
     heldout_table = ["| Opposite-run fossil | bb/100 | 95% CI | Win rate |",
                      "|---|---:|---:|---:|"]
@@ -975,32 +1679,95 @@ def _run_champion_playoff(args: argparse.Namespace) -> int:
         ci = "unavailable" if metric.get("ci95") is None else f"±{metric['ci95']:.2f}"
         heldout_table.append(f"| {group} | {metric['bb_per_100']:.2f} | {ci} "
                              f"| {metric['win_rate']:.1%} |")
-    common_ci = ("unavailable" if stage3_common.get("ci95") is None
-                 else f"±{stage3_common['ci95']:.2f}")
     heldout_ci = ("unavailable" if stage3_heldout.get("ci95") is None
                   else f"±{stage3_heldout['ci95']:.2f}")
     mixed_ci = ("unavailable" if stage3_aggressive.get("ci95") is None
                 else f"±{stage3_aggressive['ci95']:.2f}")
+    provenance_rows = [
+        f"| {member['name']} | {member.get('seed') if member.get('seed') is not None else 'checkpoint-fixed'} | {member['policy_version']} |"
+        for member in unseen_provenance["families"]
+    ]
+    lineup_rows = [
+        f"| {lineup['name']} ({lineup['stack_bb']:g}bb) | "
+        f"{', '.join(lineup['members'])} | {', '.join(str(seed) if seed is not None else 'checkpoint-fixed' for seed in lineup['seeds'])} |"
+        for lineup in unseen_provenance["lineups"]
+    ]
+    fingerprint_rows = unseen_provenance["behavioural_fingerprints"]
+    training_fingerprint_table = [
+        "| Training baseline | Stack | VPIP | PFR | Open-limp rate |",
+        "|---|---:|---:|---:|---:|",
+    ] + [
+        f"| {row['name']} | {row['stack_bb']:g}bb | {row['fingerprint']['vpip']:.3f} | "
+        f"{row['fingerprint']['pfr']:.3f} | {row['fingerprint']['open_limp_rate']:.3f} |"
+        for row in fingerprint_rows["training_baselines"]
+    ]
+    unseen_fingerprint_table = [
+        "| Unseen group | VPIP | PFR | Open-limp rate | Nearest training baseline | Euclidean distance |",
+        "|---|---:|---:|---:|---|---:|",
+    ] + [
+        f"| {row['group']} | {row['fingerprint']['vpip']:.3f} | "
+        f"{row['fingerprint']['pfr']:.3f} | {row['fingerprint']['open_limp_rate']:.3f} | "
+        f"{row['nearest_training_baseline']} ({row['nearest_baseline_stack_bb']:g}bb) | "
+        f"{row['nearest_baseline_euclidean_distance']:.3f} |"
+        for row in fingerprint_rows["unseen_groups"]
+    ]
     markdown = (
         "# Two-run poker champion playoff\n\n"
         f"Winner: **{winner['name']}** (`{winner['id']}`) from run **{winner['source_run_label']}**. "
-        f"The winner was selected from stage two at {winner['benchmark']['bb_per_100']:.2f} bb/100.\n\n"
+        f"Stage 2 score: {winner['rank_metric']['bb_per_100']:.2f} bb/100 against the selected ranking panel.\n\n"
         f"Held-out provenance: **{'verified' if held_out_verified else 'UNVERIFIED'}**.\n\n"
+        f"Ranking panel: **{args.rank_panel}** — {rank_explanation}. Stage 1 screens using that same panel. "
+        "Panel groups receive equal weight by default; unseen group values are clipped to ±500 bb/100 "
+        "for ranking, and their raw values remain in the report. The common baseline/founder panel remains "
+        "a diagnostic when ranking on unseen.\n\n"
         f"Stage 1 screened {len(candidates)} candidates on {args.stage1_deal_sets} shared deal sets. "
         f"Stage 2 advanced {len(stage2_rows)} candidates to {args.stage2_deal_sets} new shared deal sets. "
         f"Stage 3 independently estimated the winner on {args.stage3_deal_sets} fresh sets in `playoff-stage3-v1`.\n\n"
         f"Estimated cost at 250 table hands/second: {table_hands['total']:,} hands, "
         f"about {estimated_minutes:.1f} minutes for this pool and panel.\n\n"
+        "## Unseen panel provenance\n\n"
+        f"Version `{unseen_provenance['version']}`; seed domain `{unseen_provenance['seed_domain']}`; "
+        "fixed stack depths 100bb and 40bb. Hand-coded policy families are not registered in `BASELINE_NAMES`, "
+        "so training cannot sample them. The saved bot is the repository's independent checksummed Ivey transfer "
+        "checkpoint adapted in process. Policy identity, genome-hash, baseline-name, and label checks were "
+        f"{'disjoint' if unseen_provenance['identity_disjoint_from_training_panel'] else 'not disjoint'} "
+        f"against {unseen_provenance['training_panel_member_count_checked']} readable training-panel members "
+        f"(sources: {', '.join(unseen_provenance['training_panel_sources'])}). "
+        f"Training provenance complete: **{str(provenance_complete).lower()}**.\n\n"
+        + ("Provenance gaps: " + "; ".join(provenance_reasons) + ".\n\n"
+           if provenance_reasons else "")
+        + "| Policy family | Seed | Version |\n|---|---:|---|\n"
+        + "\n".join(provenance_rows) + "\n\n"
+        "| Mixed lineup (stack) | Members | Seeds |\n|---|---|---|\n"
+        + "\n".join(lineup_rows) + "\n\n"
+        "## Behavioural fingerprints\n\n"
+        f"Fixed probe `{fingerprint_rows['probe_set']['version']}`: "
+        f"{fingerprint_rows['probe_set']['starting_hand_classes']} starting-hand classes, "
+        f"{len(fingerprint_rows['probe_set']['positions'])} positions, and two preflop contexts. "
+        "Open-limp rate is the call rate when the pot is unopened and a price is present. "
+        "Nearest-baseline distance is Euclidean across VPIP, PFR, and open-limp rate.\n\n"
+        + "\n".join(training_fingerprint_table) + "\n\n"
+        + "\n".join(unseen_fingerprint_table) + "\n\n"
         "## Candidate pools\n\n"
         + "\n".join(stage1_table) + "\n\n"
         "## Stage 2 finalists\n\n"
         + "\n".join(stage2_table) + "\n\n"
-        "## Stage 2 common-panel matchups\n\n"
-        + "\n".join(head_to_head) + "\n\n"
-        "## Winner: stage 3 common baseline and founder matchups\n\n"
-        f"Aggregate: {stage3_common['bb_per_100']:.2f} bb/100, 95% CI {common_ci}, "
-        f"win rate {stage3_common['win_rate']:.1%}, {stage3_common['sessions']} sessions.\n\n"
+        "## Stage 2 paired gaps\n\n"
+        f"These are {STAGE2_GAP_CAVEAT}. Positive values favor the stage-two leader. "
+        "The Student-t intervals use session-level candidate differences.\n\n"
+        + "\n".join(gap_table) + "\n\n"
+        "## Stage 2 common-panel diagnostic\n\n"
+        + "\n".join(common_matchups) + "\n\n"
+        "## Stage 2 unseen-panel ranking inputs\n\n"
+        + "\n".join(unseen_matchups) + "\n\n"
+        "## Winner: stage 3 selected ranking panel\n\n"
+        + metric_line("Aggregate", stage3_rank_metric) + "\n\n"
+        "## Winner: stage 3 common-panel diagnostic\n\n"
+        + metric_line("Aggregate", stage3_panels["common"]) + "\n\n"
         + "\n".join(final_common) + "\n\n"
+        "## Winner: stage 3 unseen-panel diagnostic\n\n"
+        + metric_line("Aggregate", stage3_panels["unseen"]) + "\n\n"
+        + "\n".join(final_unseen) + "\n\n"
         "## Winner: opposite-run held-out fossils\n\n"
         f"Aggregate: {stage3_heldout['bb_per_100']:.2f} bb/100, 95% CI {heldout_ci}, "
         f"win rate {stage3_heldout['win_rate']:.1%}, {stage3_heldout['sessions']} sessions.\n\n"
@@ -1057,6 +1824,9 @@ def champion_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--founders-dir", default=str(Path(__file__).with_name("founders")))
     parser.add_argument("--stage2-finalists", type=int, default=None,
                         help=f"two-run playoff candidates advancing to stage 2 (default: {CHAMPION_PLAYOFF_FINALISTS})")
+    parser.add_argument("--rank-panel", choices=("unseen", "common", "both"), default=None,
+                        help=("ranking panel for stages 1, 2, and 3; both equally weights common and "
+                              "unseen means after clipping unseen groups (default: both)"))
     parser.add_argument("--stage1-deal-sets", type=int, default=None,
                         help=f"paired stage 1 deal sets per candidate (default: {CHAMPION_PLAYOFF_STAGE1_DEAL_SETS})")
     parser.add_argument("--stage2-deal-sets", type=int, default=None,
@@ -1078,6 +1848,7 @@ def champion_main(argv: list[str] | None = None) -> int:
                 or args.final_session_hands is not None):
             parser.error("single-run shortlist and session options cannot be combined with --runs")
         try:
+            args.rank_panel = "both" if args.rank_panel is None else args.rank_panel
             args.stage2_finalists = (CHAMPION_PLAYOFF_FINALISTS if args.stage2_finalists is None
                                      else args.stage2_finalists)
             args.stage1_deal_sets = (CHAMPION_PLAYOFF_STAGE1_DEAL_SETS
@@ -1102,7 +1873,7 @@ def champion_main(argv: list[str] | None = None) -> int:
             return _run_champion_playoff(args)
         except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
             parser.error(str(exc))
-    playoff_options = (args.stage2_finalists, args.stage1_deal_sets,
+    playoff_options = (args.stage2_finalists, args.rank_panel, args.stage1_deal_sets,
                        args.stage2_deal_sets, args.stage3_deal_sets,
                        args.stage1_session_hands, args.stage2_session_hands,
                        args.stage3_session_hands)

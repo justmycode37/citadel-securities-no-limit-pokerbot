@@ -201,6 +201,8 @@ def play_hand(policies: Sequence[Any], seat_ids: Sequence[str] | None = None,
                 "max_raise_to": max_raise_to, "min_raise_size": min_raise_size,
                 "can_raise": can_raise, "players": public_players,
                 "active_opponents": sum(1 for i in range(n) if i != seat and not folded[i]),
+                "players_to_act": sum(1 for i in pending
+                                      if not folded[i] and stacks[i] > 1e-12),
                 "opponents_with_chips": sum(1 for i in range(n) if i != seat and not folded[i] and stacks[i] > 0),
                 "preflop_aggressor_id": None if preflop_aggressor is None else seat_ids[preflop_aggressor],
                 "last_aggressor_id": None if last_aggressor is None else seat_ids[last_aggressor],
