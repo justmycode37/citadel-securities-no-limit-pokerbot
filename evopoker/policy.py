@@ -30,6 +30,20 @@ def _cutoff(top_fraction: float) -> float:
     return 1.0 - max(0.0, min(1.0, top_fraction))
 
 
+def _is_speculative_overlimp(hole: tuple[int, int]) -> bool:
+    """Small pairs and suited ace/connected hands have multiway value."""
+    label = preflop_class(hole)
+    if len(label) == 2:
+        return label[0] == label[1] and label[0] in "2345678"
+    if not label.endswith("s"):
+        return False
+    high, low = label[0], label[1]
+    if high == "A":
+        return True
+    ranks = "23456789TJQKA"
+    return ranks.index(high) >= ranks.index("7") and ranks.index(high) - ranks.index(low) <= 2
+
+
 def _is_draw(hole: tuple[int, int], board: tuple[int, ...]) -> bool:
     return bool(draw_outs(hole, board))
 
@@ -167,11 +181,152 @@ def _postflop_pot_odds(obs: dict[str, Any]) -> float:
         return 0.0
     hero_stack = max(0.0, float(obs.get("stack", call_amount)))
     hero_is_all_in = hero_stack - call_amount <= 1e-12
+    if _postflop_all_in_river_with_pending(obs, call_amount):
+        expected_price = _postflop_all_in_river_price(obs, call_amount)
+        if expected_price is not None:
+            return expected_price
     if hero_is_all_in or _postflop_call_is_terminal(obs):
         eligible_pot = _postflop_eligible_pot_after_call(obs, call_amount)
         if eligible_pot is not None and eligible_pot > 1e-12:
             return min(1.0, call_amount / eligible_pot)
     return call_amount / max(1e-12, pot + call_amount)
+
+
+def _postflop_all_in_river_with_pending(obs: dict[str, Any],
+                                       call_amount: float | None = None) -> bool:
+    if obs.get("street") != "river":
+        return False
+    if call_amount is None:
+        call_amount = _postflop_call_amount(obs)
+    hero_stack = max(0.0, float(obs.get("stack", 0.0)))
+    return (call_amount > 1e-12 and hero_stack - call_amount <= 1e-12
+            and _other_player_owes_action(obs))
+
+
+def _postflop_all_in_river_scenarios(
+        obs: dict[str, Any], call_amount: float
+) -> list[tuple[float, float, tuple[str, ...]]] | None:
+    """List fold/call outcomes as (probability, eligible pot, live opponents)."""
+    players = obs.get("players", ())
+    if not players or not all("contribution" in player for player in players):
+        return None
+    contributions = [max(0.0, float(player["contribution"])) for player in players]
+    pot = max(0.0, float(obs.get("pot", 0.0)))
+    if abs(sum(contributions) - pot) > max(1e-9, pot * 1e-9):
+        return None
+    hero_id = str(obs.get("seat_id", ""))
+    hero_index = next((i for i, player in enumerate(players)
+                       if str(player.get("id", "")) == hero_id), None)
+    if hero_index is None:
+        return None
+    current_bet = float(obs.get("current_bet", 0.0))
+    pending = []
+    for i, player in enumerate(players):
+        if (i == hero_index or not player.get("in_hand", False)
+                or player.get("all_in", False)):
+            continue
+        stack = max(0.0, float(player.get("stack", 0.0)))
+        owed = max(0.0, current_bet - float(player.get("round_contribution", 0.0)))
+        if stack > 1e-12 and owed > 1e-12:
+            pending.append((i, min(stack, owed)))
+    if not pending:
+        return None
+
+    stats = obs.get("opponent_stats", {})
+    call_probabilities = []
+    for index, _amount in pending:
+        player_id = str(players[index].get("id", ""))
+        row = stats.get(player_id, {})
+        opportunities = max(0.0, float(row.get("faced_bet", 0.0)))
+        if opportunities <= 0.0:
+            fold_probability = 0.5
+        else:
+            observed_folds = float(row.get(
+                "folds_to_bet",
+                opportunities * max(0.0, min(1.0, float(row.get("fold_to_bet", 0.5)))),
+            ))
+            observed_folds = max(0.0, min(opportunities, observed_folds))
+            # Smooth actual response opportunities, not all hands played.
+            fold_probability = (observed_folds + 8.0 * 0.5) / (opportunities + 8.0)
+        call_probabilities.append(1.0 - fold_probability)
+
+    hero_after = contributions[hero_index] + call_amount
+    scenarios = []
+    for mask in range(1 << len(pending)):
+        probability = 1.0
+        added_calls: dict[int, float] = {}
+        calling_ids = set()
+        for bit, ((index, amount), call_probability) in enumerate(
+                zip(pending, call_probabilities)):
+            calls = bool(mask & (1 << bit))
+            probability *= call_probability if calls else 1.0 - call_probability
+            if calls:
+                added_calls[index] = amount
+                calling_ids.add(str(players[index].get("id", "")))
+        if probability <= 1e-12:
+            continue
+        eligible_pot = 0.0
+        for index, contribution in enumerate(contributions):
+            contribution_after = contribution + (call_amount if index == hero_index else
+                                                  added_calls.get(index, 0.0))
+            eligible_pot += min(contribution_after, hero_after)
+        opponent_ids = tuple(
+            str(player.get("id", "")) for i, player in enumerate(players)
+            if i != hero_index and player.get("in_hand", False)
+            and (i not in {pending_index for pending_index, _ in pending}
+                 or str(player.get("id", "")) in calling_ids)
+        )
+        if eligible_pot > 1e-12:
+            scenarios.append((probability, eligible_pot, opponent_ids))
+    return scenarios or None
+
+
+def _postflop_all_in_river_price(obs: dict[str, Any],
+                                 call_amount: float) -> float | None:
+    scenarios = _postflop_all_in_river_scenarios(obs, call_amount)
+    if scenarios is None:
+        return None
+    expected_eligible_pot = sum(probability * eligible_pot
+                                for probability, eligible_pot, _opponents in scenarios)
+    return min(1.0, call_amount / max(1e-12, expected_eligible_pot))
+
+
+def _range_strength_for_ids(obs: dict[str, Any], opponent_ids: tuple[str, ...]) -> float:
+    stats = obs.get("opponent_stats", {})
+    rows = [stats[opponent_id] for opponent_id in opponent_ids
+            if opponent_id in stats and int(stats[opponent_id].get("hands", 0)) >= 2]
+    if not rows:
+        return 0.0
+    vpip = sum(float(row.get("vpip", 0.0)) for row in rows) / len(rows)
+    pfr = sum(float(row.get("pfr", 0.0)) for row in rows) / len(rows)
+    return max(0.0, min(1.0, (0.28 - vpip) * 2.2 + (pfr - 0.10) * 0.35))
+
+
+def _postflop_all_in_river_bettor_ids(obs: dict[str, Any]) -> tuple[str, ...]:
+    """Identify the player whose wager hero is calling, independent of callers."""
+    players = obs.get("players", ())
+    hero_id = str(obs.get("seat_id", ""))
+    current_bet = float(obs.get("current_bet", 0.0))
+    aggressive = {"bet", "raise", "all_in", "jam"}
+    history = [action for action in obs.get("action_history", ())
+               if action.get("street") == "river"
+               and action.get("action") in aggressive
+               and float(action.get("current_bet", 0.0)) + 1e-12 >= current_bet]
+    if history:
+        latest = history[-1]
+        bettor_id = latest.get("seat_id")
+        if bettor_id is None and isinstance(latest.get("seat"), int):
+            seat = latest["seat"]
+            if 0 <= seat < len(players):
+                bettor_id = players[seat].get("id")
+        if bettor_id is not None and str(bettor_id) != hero_id:
+            return (str(bettor_id),)
+    # Hand-built observations may omit the trace. A live player already at the
+    # current contribution level has put in the wager; pending callers have not.
+    return tuple(str(player.get("id", "")) for player in players
+                 if str(player.get("id", "")) != hero_id
+                 and player.get("in_hand", False)
+                 and float(player.get("round_contribution", 0.0)) + 1e-12 >= current_bet)
 
 
 def _postflop_eligible_pot_after_call(obs: dict[str, Any], call_amount: float) -> float | None:
@@ -229,9 +384,13 @@ def _other_player_owes_action(obs: dict[str, Any]) -> bool:
 def _postflop_call_is_terminal(obs: dict[str, Any]) -> bool:
     """Whether calling leaves no chips available for future betting."""
     if obs.get("street") == "river":
-        # River calls have no future streets, but the equity estimate includes
-        # every active opponent. Use the strict heads-up/showdown price only
-        # after nobody behind hero can still fold or call this wager.
+        # A river call that exhausts hero's stack closes hero's decisions even
+        # if another player acts afterward; their fold/call outcomes are priced
+        # separately by the all-in river helpers.
+        river_call = _postflop_call_amount(obs)
+        hero_stack = max(0.0, float(obs.get("stack", 0.0)))
+        if river_call > 1e-12 and hero_stack - river_call <= 1e-12:
+            return True
         return not _other_player_owes_action(obs)
 
     hero_stack = max(0.0, float(obs.get("stack", 0.0)))
@@ -489,11 +648,41 @@ class GenomePolicy:
             return _cached_preflop_call_equity(
                 _canonical_preflop_hole(hole),
                 _committed_preflop_opponents(obs), range_strength)
+        if _postflop_all_in_river_with_pending(obs):
+            return self._expected_all_in_river_equity(obs, hole, board)
         return postflop_equity(
             hole, board,
             max(1, int(obs["active_opponents"])), range_strength,
             self._g("post_draw_respect"),
         )
+
+    def _expected_all_in_river_equity(self, obs: dict[str, Any],
+                                     hole: tuple[int, int],
+                                     board: tuple[int, ...]) -> float:
+        """Weight showdown equity by each pending player's fold/call case."""
+        scenarios = _postflop_all_in_river_scenarios(
+            obs, _postflop_call_amount(obs))
+        if scenarios is None:
+            _station, _nit, _maniac, _fold_rate, range_strength = self._read_opponents(obs)
+            return postflop_equity(
+                hole, board, max(1, int(obs["active_opponents"])),
+                range_strength * self._g("ada_model_weight"),
+                self._g("post_draw_respect"))
+        expected_award = 0.0
+        expected_eligible_pot = 0.0
+        # Pending players' individual fold/call frequencies determine which
+        # showdown cases occur. Keep the bettor's observed range fixed in both
+        # cases so a loose caller cannot make a tight shove look weaker.
+        bettor_range = (_range_strength_for_ids(
+            obs, _postflop_all_in_river_bettor_ids(obs))
+            * self._g("ada_model_weight"))
+        for probability, eligible_pot, opponent_ids in scenarios:
+            equity = postflop_equity(
+                hole, board, max(1, len(opponent_ids)), bettor_range,
+                self._g("post_draw_respect"))
+            expected_award += probability * eligible_pot * equity
+            expected_eligible_pot += probability * eligible_pot
+        return expected_award / max(1e-12, expected_eligible_pot)
 
     def _preflop_action(self, obs: dict[str, Any], rng: random.Random) -> dict[str, Any]:
         g = self._g
@@ -515,12 +704,55 @@ class GenomePolicy:
         position_gene = g("ada_position")
 
         if raise_count == 0:
-            if position == "BB" and limpers:
-                isolate_freq = 0.01 + 0.19 * g("pf_3bet_value")
-                if strength >= _cutoff(isolate_freq) and obs["can_raise"]:
-                    target = max(float(obs["min_raise_to"]), 2.5 + limpers)
-                    return {"action": "raise", "raise_to": target}
-                return {"action": "check"}
+            if limpers:
+                if stack_total <= 15.0:
+                    jam_freq = 0.05 + 0.65 * g("pf_short_jam") * (0.75 + 0.25 * depth)
+                    if strength >= _cutoff(jam_freq) and obs["can_raise"]:
+                        return {"action": "all_in"}
+                if position == "BB":
+                    isolate_freq = 0.01 + 0.19 * g("pf_3bet_value")
+                    if strength >= _cutoff(isolate_freq) and obs["can_raise"]:
+                        size = 2.0 + 3.0 * g("pf_open_size") + limpers
+                        return {"action": "raise", "raise_to": max(
+                            float(obs["min_raise_to"]), size)}
+                    return {"action": "check"}
+
+                if position in {"BTN", "CO", "HJ"}:
+                    isolate_freq = (0.05 + 0.75 * g("pf_open_late"))
+                    isolate_freq *= 1.0 + 0.30 * position_gene
+                elif position == "SB":
+                    isolate_freq = 0.05 + 0.75 * g("pf_open_sb")
+                    isolate_freq *= 1.0 - 0.28 * position_gene
+                else:
+                    isolate_freq = 0.03 + 0.48 * g("pf_open_early")
+                    isolate_freq *= 1.0 - 0.28 * position_gene
+                isolate_freq /= 1.0 + 0.10 * max(0, limpers - 1)
+                isolate_freq = max(0.01, min(0.90, isolate_freq))
+                if strength >= _cutoff(isolate_freq):
+                    if obs["can_raise"]:
+                        size = 2.0 + 3.0 * g("pf_open_size")
+                        if stack_total <= 25.0:
+                            size *= 1.0 - 0.28 * depth
+                        size += limpers
+                        return {"action": "raise", "raise_to": max(
+                            float(obs["min_raise_to"]), size)}
+                    call_limit = max(0.0, float(obs["call_amount"]))
+                    return {"action": "call"} if call_limit > 1e-12 else {"action": "check"}
+
+                call_limit = max(0.0, float(obs["call_amount"]))
+                overlimp_gene = (g("pf_bb_defend") if position == "SB"
+                                 else g("pf_call_vs_raise"))
+                overlimp_freq = (0.05 + 0.85 * g("pf_bb_defend")
+                                 if position == "SB"
+                                 else 0.04 + 0.48 * g("pf_call_vs_raise"))
+                if (_is_speculative_overlimp(hole)
+                        and overlimp_gene >= 0.15
+                        and 1e-12 < call_limit <= 2.0):
+                    return {"action": "call"}
+                if strength >= _cutoff(overlimp_freq) and call_limit > 1e-12:
+                    return {"action": "call"}
+                return {"action": "fold" if call_limit > 1e-12 else "check"}
+
             if position == "BB" and call_amount <= 1e-12:
                 return {"action": "check"}
             if position in {"BTN", "CO", "HJ"} or position.startswith("UTG") or position == "MP":
@@ -547,7 +779,8 @@ class GenomePolicy:
                 freq += 0.12 * tilt
             freq = max(0.01, min(1.0, freq))
             if strength >= _cutoff(freq):
-                if g("pf_limp") > 0.0 and rng.random() < 0.8 * g("pf_limp") and call_amount > 0:
+                if (g("pf_limp") > 0.0 and rng.random() < 0.8 * g("pf_limp")
+                        and call_amount > 0):
                     return {"action": "call"}
                 size = 2.0 + 3.0 * g("pf_open_size")
                 if stack_total <= 25.0:
@@ -555,11 +788,7 @@ class GenomePolicy:
                 if call_amount <= 1e-12 and not obs["can_raise"]:
                     return {"action": "check"}
                 return {"action": "raise", "raise_to": max(float(obs["min_raise_to"]), size)}
-            if position == "SB" and call_amount > 0 and limpers:
-                complete_freq = 0.05 + 0.85 * g("pf_bb_defend")
-                if strength >= _cutoff(complete_freq):
-                    return {"action": "call"}
-            elif position == "SB" and call_amount > 0 and strength >= _cutoff(0.05 + 0.85 * g("pf_bb_defend")):
+            if position == "SB" and call_amount > 0 and strength >= _cutoff(0.05 + 0.85 * g("pf_bb_defend")):
                 return {"action": "call"}
             return {"action": "fold" if call_amount > 0 else "check"}
 
@@ -620,7 +849,10 @@ class GenomePolicy:
         vs_nit = model * g("ada_vs_nit") if nit else 0.0
         vs_maniac = model * g("ada_vs_maniac") if maniac else 0.0
         draw_respect = g("post_draw_respect")
-        equity = postflop_equity(hole, board, active, range_strength, draw_respect)
+        if _postflop_all_in_river_with_pending(obs):
+            equity = self._expected_all_in_river_equity(obs, hole, board)
+        else:
+            equity = postflop_equity(hole, board, active, range_strength, draw_respect)
         self._last_postflop_call_equity = equity
         has_draw = _is_draw(hole, board)
         history = [a for a in obs["action_history"] if a["street"] == street]

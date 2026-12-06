@@ -13,18 +13,26 @@ from .baselines import BASELINE_NAMES
 from .engine import play_hand
 
 BENCHMARK_TABLE_SIZE = 6
+MIXED_TABLE_OPPONENT_COUNT = 4
 SESSION_HANDS = 50
 MIN_CI_SESSIONS = 8
 DEFAULT_DEAL_SETS = 40 * SESSION_HANDS
-# Eight validation sessions of 10 deal sets and eight final sessions of 15
-# deal sets provide session-level CIs without making a 24-candidate champion
-# validation prohibitively long. At 91 opponent groups, six rotated seats,
-# 250 table hands/second across two workers, 80 validation sets for 24
-# candidates plus 120 final sets for three finalists take about 84 minutes.
+# The legacy single-run champion mode keeps its original 80/120-set budgets.
 CHAMPION_DEFAULT_DEAL_SETS = 80
 CHAMPION_FINAL_DEFAULT_DEAL_SETS = 120
 CHAMPION_VALIDATION_SESSION_HANDS = 10
 CHAMPION_FINAL_SESSION_HANDS = 15
+# Two-run playoff defaults. With 24 candidates per run, 8 advancing, 80
+# common baseline/founder opponents, and 12 held-out fossils, these budgets
+# run about 1.21M table hands (about 81 minutes at 250 hands/second).
+CHAMPION_PLAYOFF_POOL_SIZE = 24
+CHAMPION_PLAYOFF_FINALISTS = 8
+CHAMPION_PLAYOFF_STAGE1_DEAL_SETS = 24
+CHAMPION_PLAYOFF_STAGE2_DEAL_SETS = 120
+CHAMPION_PLAYOFF_STAGE3_DEAL_SETS = 360
+CHAMPION_PLAYOFF_STAGE1_SESSION_HANDS = 6
+CHAMPION_PLAYOFF_STAGE2_SESSION_HANDS = 10
+CHAMPION_PLAYOFF_STAGE3_SESSION_HANDS = 10
 MAX_WORKERS = 2
 
 
@@ -51,7 +59,8 @@ def _seed_for_domain(domain: str, deal_index: int) -> int:
 def _new_raw() -> dict[str, float | int]:
     return {"hands": 0, "vpip_hands": 0, "pfr_hands": 0, "bets": 0, "raises": 0, "calls": 0,
             "folds_to_bet": 0, "faced_bet": 0, "saw_flop": 0, "showdowns": 0,
-            "showdown_wins": 0, "bb_won_showdown": 0.0}
+            "showdown_wins": 0, "bb_won_showdown": 0.0,
+            "open_limp_hands": 0, "overlimp_hands": 0}
 
 
 def _make_lane(candidate: dict[str, Any], opponent: dict[str, Any], candidate_seat: int):
@@ -92,7 +101,7 @@ def _run_session(args: tuple[dict, list[tuple[str, dict]], int, int, str, float]
                 )
                 for seat in range(BENCHMARK_TABLE_SIZE):
                     for key in raw[seat]:
-                        raw[seat][key] = float(raw[seat][key]) + float(stats[seat][key])
+                        raw[seat][key] = float(raw[seat][key]) + float(stats[seat].get(key, 0))
                     if hasattr(policies[seat], "observe_result"):
                         policies[seat].observe_result(net[seat])
                 # Candidate occupies the same lane's designated seat.
@@ -197,4 +206,106 @@ def run_benchmark(candidate: dict, opponents: list[dict], n_deal_sets: int,
         "session_hands": session_hands,
         "sessions": len(session_rows),
         "by_opponent_group": by_group,
+    }
+
+
+def _run_mixed_session(args: tuple[dict, list[dict], int, int, str, float]) -> dict[str, Any]:
+    candidate, opponents, start_deal, deal_count, seed_domain, stack_bb = args
+    table_size = len(opponents) + 1
+    lanes = []
+    for candidate_seat in range(table_size):
+        candidate_policy = _as_policy(candidate, f"candidate-{candidate_seat}")
+        opponent_policies = [
+            _as_policy(spec, f"opponent-{index}-lane-{candidate_seat}")
+            for index, spec in enumerate(opponents)
+        ]
+        lanes.append((candidate_seat, candidate_policy, _new_raw(),
+                      opponent_policies, [_new_raw() for _ in opponent_policies]))
+
+    deal_values: list[float] = []
+    for deal_index in range(start_deal, start_deal + deal_count):
+        seed = _seed_for_domain(seed_domain, deal_index)
+        rotated_values = []
+        opponent_rotation = deal_index % len(opponents)
+        opponent_order = [(opponent_rotation + offset) % len(opponents)
+                          for offset in range(len(opponents))]
+        for candidate_seat, candidate_policy, candidate_raw, opponent_policies, opponent_raw in lanes:
+            policies: list[Any] = [None] * table_size
+            raw: list[dict[str, float | int]] = [None] * table_size  # type: ignore[list-item]
+            policies[candidate_seat] = candidate_policy
+            raw[candidate_seat] = candidate_raw
+            for offset, opponent_index in enumerate(opponent_order):
+                seat = (candidate_seat + 1 + offset) % table_size
+                policies[seat] = opponent_policies[opponent_index]
+                raw[seat] = opponent_raw[opponent_index]
+            prior = [_summarize(row, int(row["hands"])) if int(row["hands"]) else
+                     {"hands": 0, "vpip": 0.0, "pfr": 0.0, "af": 0.0,
+                      "wtsd": 0.0, "wsd": 0.0, "fold_to_bet": 0.0,
+                      "open_limp": 0.0, "overlimp": 0.0,
+                      "open_limp_hands": 0, "overlimp_hands": 0}
+                     for row in raw]
+            for seat, policy in enumerate(policies):
+                if hasattr(policy, "set_opponent_stats"):
+                    policy.set_opponent_stats({f"seat-{other}": prior[other]
+                                               for other in range(table_size)
+                                               if other != seat})
+            ids = [f"seat-{seat}" for seat in range(table_size)]
+            net, stats = play_hand(policies, ids, stack_bb=stack_bb,
+                                   button=deal_index % table_size, seed=seed)
+            for seat in range(table_size):
+                for key in raw[seat]:
+                    raw[seat][key] = float(raw[seat][key]) + float(stats[seat].get(key, 0))
+                if hasattr(policies[seat], "observe_result"):
+                    policies[seat].observe_result(net[seat])
+            rotated_values.append(net[candidate_seat])
+        deal_values.append(sum(rotated_values) / table_size)
+    return {"deal_values": deal_values, "start_deal": start_deal,
+            "deal_count": deal_count}
+
+
+def run_mixed_table_benchmark(candidate: dict, opponents: list[dict], n_deal_sets: int,
+                              seed_domain: str, workers: int = 1,
+                              session_hands: int = SESSION_HANDS) -> dict[str, Any]:
+    """Benchmark one candidate in a fixed mixed table with all seats rotated."""
+    if candidate.get("kind") not in {"genome", "baseline"}:
+        raise ValueError("candidate must be a genome or baseline SeatSpec")
+    if not opponents or any(opponent.get("kind") not in {"genome", "baseline"}
+                            for opponent in opponents):
+        raise ValueError("mixed table requires one or more valid opponent SeatSpecs")
+    if len(opponents) + 1 > 9:
+        raise ValueError("mixed table cannot exceed nine seats")
+    if n_deal_sets < 0:
+        raise ValueError("n_deal_sets must be non-negative")
+    if workers < 1:
+        raise ValueError("workers must be at least one")
+    if session_hands < 1:
+        raise ValueError("session_hands must be at least one")
+    if not isinstance(seed_domain, str) or not seed_domain:
+        raise ValueError("seed_domain must be a non-empty string")
+    workers = min(workers, MAX_WORKERS)
+    tasks = [(candidate, opponents, start, min(session_hands, n_deal_sets - start),
+              seed_domain, 100.0)
+             for start in range(0, n_deal_sets, session_hands)]
+    if workers > 1 and len(tasks) > 1:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            session_rows = list(pool.map(_run_mixed_session, tasks))
+    else:
+        session_rows = [_run_mixed_session(task) for task in tasks]
+    overall = []
+    for row in session_rows:
+        values = row["deal_values"]
+        if values:
+            overall.append((sum(values) / len(values), len(values)))
+    label = "mixed / " + " + ".join(str(opponent.get("name", opponent.get("id", "opponent")))
+                                      for opponent in opponents)
+    return {
+        **_summary(overall, n_deal_sets),
+        "seed_domain": seed_domain,
+        "workers": workers,
+        "table_size": len(opponents) + 1,
+        "session_hands": session_hands,
+        "sessions": len(session_rows),
+        "opponent_group": label,
+        "opponents": [str(opponent.get("name", opponent.get("id", "opponent")))
+                      for opponent in opponents],
     }

@@ -7,7 +7,8 @@ from typing import Any
 
 from .genetics import (
     GENE_LOCATIONS, GENE_NAMES, NEUTRAL_GENES, STRATEGY_GENES, Individual,
-    deleterious_load_frequency, mutation_multiplier,
+    deleterious_load_frequency, load_heterozygous_locus_count,
+    load_homozygous_locus_count, mutation_multiplier,
 )
 
 
@@ -229,6 +230,8 @@ def snapshot_metrics(
 
     labels = {ind.species for ind in all_individuals}
     mutation_values = [mutation_multiplier(ind.genome) for ind in all_individuals]
+    homozygous_load_values = [load_homozygous_locus_count(ind.genome) for ind in all_individuals]
+    heterozygous_load_values = [load_heterozygous_locus_count(ind.genome) for ind in all_individuals]
     ancestry_by_deme = []
     for deme in demes:
         ancestry_rows = [_ancestry(ind) for ind in deme]
@@ -272,6 +275,12 @@ def snapshot_metrics(
         "legacy_kinship_assumed_unrelated_count": max(0, int(legacy_kinship_assumed_unrelated_count)),
         "genetic_load_allele_frequency": deleterious_load_frequency([x.genome for x in all_individuals]),
         "genetic_load_mean_noise": sum(ind.load_noise() for ind in all_individuals) / len(all_individuals) if all_individuals else 0.0,
+        "genetic_load_mean_homozygous_loci": sum(homozygous_load_values) / len(homozygous_load_values) if homozygous_load_values else 0.0,
+        "genetic_load_mean_heterozygous_loci": sum(heterozygous_load_values) / len(heterozygous_load_values) if heterozygous_load_values else 0.0,
+        "genetic_load_homozygous_loci_by_deme": [
+            sum(load_homozygous_locus_count(ind.genome) for ind in deme) / len(deme) if deme else 0.0
+            for deme in demes
+        ],
         "inbreeding_coefficient": f_is,
         "inbreeding_by_deme": f_is_by_deme,
         "mean_mutation_multiplier": sum(mutation_values) / len(mutation_values) if mutation_values else 0.0,

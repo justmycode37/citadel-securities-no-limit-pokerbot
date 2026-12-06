@@ -22,8 +22,9 @@ from .biology.events import apply_events
 from .biology.genetics import (
     INDIVIDUAL_SCHEMA_VERSION, LIFE_HISTORY_GENES, NEUTRAL_GENES, STRATEGY_GENES,
     Individual, attach_kinship_matrix, clone_individual, founder_genome, homozygous_genome,
-    initialize_kinship_matrix, prune_kinship_matrix, random_genome,
-    reconstruct_kinship_matrix,
+    initialize_kinship_matrix, load_heterozygous_locus_count,
+    load_homozygous_locus_count, mutation_multiplier,
+    prune_kinship_matrix, random_genome, reconstruct_kinship_matrix,
 )
 from .biology.metrics import snapshot_metrics
 from .biology.population import energy_fitness, migrate, reproduce_generation, shrunk_bb_per_100, shrunk_paired_bb_per_100
@@ -33,9 +34,14 @@ from .founders import load_founders
 from . import policy as _policy_module
 
 
-CODE_VERSION = "evopoker-centered-panel-kinship-river-v7"
+CODE_VERSION = "evopoker-v9-loadcost-limppunisher-playoff"
 KINSHIP_MODEL_VERSION = 3
 TRAINING_PANEL_FORMAT_VERSION = 2
+LEGACY_DEFAULT_BASELINE_ZOO = (
+    "random-legal", "calling-station", "nit", "maniac", "tag", "lag", "pot-odds",
+)
+SHIPPED_DEFAULT_BASELINE_ZOO = (*LEGACY_DEFAULT_BASELINE_ZOO, "limp-punisher")
+PENDING_BASELINES = {"limp-punisher"}
 
 
 @dataclass(frozen=True)
@@ -130,6 +136,7 @@ def _policy_code_version() -> str:
 
 def _effective_fitness_settings(
     ecology: dict[str, Any], duplicate_hand_fraction: float | None = None,
+    biology: dict[str, Any] | None = None,
 ) -> dict[str, float | bool]:
     """Return the numeric settings actually used by selection and scoring."""
     if duplicate_hand_fraction is None:
@@ -138,17 +145,130 @@ def _effective_fitness_settings(
             duplicate_hand_fraction = 0.0
     return {
         "selection_enabled": bool(ecology.get("selection_enabled", True)),
+        "load_selection_active": bool(ecology.get("selection_enabled", True)),
         "selection_strength": float(ecology.get("selection_strength", 0.7)),
         "duplicate_hand_fraction": max(0.0, min(1.0, float(duplicate_hand_fraction))),
-        "within_deme_fitness_weight": max(0.0, float(ecology.get("within_deme_fitness_weight", 0.35))),
-        "duplicate_fitness_weight": max(0.0, float(ecology.get("duplicate_fitness_weight", 0.65))),
+        "within_deme_fitness_weight": max(0.0, float(ecology.get("within_deme_fitness_weight", 0.15))),
+        "duplicate_fitness_weight": max(0.0, float(ecology.get("duplicate_fitness_weight", 0.85))),
         "fitness_transform_scale_bb_per_100": max(1e-9, float(ecology.get("fitness_transform_scale_bb_per_100", 50.0))),
         "selection_prior_variance": max(0.0, float(ecology.get("selection_prior_variance", 400.0))),
         "selection_noise_sd_per_200_hands": max(0.0, float(ecology.get("selection_noise_sd_per_200_hands", 65.0))),
         "duplicate_selection_prior_variance": max(0.0, float(ecology.get("duplicate_selection_prior_variance", 1000.0))),
         "duplicate_selection_noise_fallback_sd_per_200_hands": max(0.0, float(ecology.get("duplicate_selection_noise_fallback_sd_per_200_hands", 65.0))),
         "duplicate_noise_floor_sd_per_200_hands": max(0.0, float(ecology.get("duplicate_noise_floor_sd_per_200_hands", 5.0))),
+        "load_homozygous_selection_cost": max(0.0, min(1.0, float((biology or {}).get("load_homozygous_selection_cost", 0.04)))),
+        "load_heterozygous_dominance": max(0.0, min(1.0, float((biology or {}).get("load_heterozygous_dominance", 0.1)))),
     }
+
+
+def _default_duplicate_fossil_min_hands(
+    combined_minimum: int, duplicate_fraction: float, shipped_default_roster: bool = False,
+) -> int:
+    combined_minimum = max(0, int(combined_minimum))
+    duplicate_fraction = min(1.0, max(0.0, float(duplicate_fraction)))
+    if (
+        shipped_default_roster and combined_minimum == 600
+        and math.isclose(duplicate_fraction, 0.5, rel_tol=0.0, abs_tol=1e-12)
+    ):
+        return 450
+    return int(math.ceil(combined_minimum * duplicate_fraction))
+
+
+def _apply_resume_config_defaults(config: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Apply this release's changed defaults to legacy checkpoints once.
+
+    Values that were explicitly customized remain intact. A value matching the
+    previous duplicate-weight default is upgraded to the new default.
+    """
+    changes: dict[str, dict[str, Any]] = {}
+    biology = config.setdefault("biology", {})
+    ecology = config.setdefault("ecology", {})
+    baseline_zoo = ecology.get("baseline_zoo")
+    used_legacy_default_baselines = (
+        isinstance(baseline_zoo, list) and tuple(baseline_zoo) == LEGACY_DEFAULT_BASELINE_ZOO
+    )
+    uses_shipped_default_baselines = (
+        isinstance(baseline_zoo, list)
+        and tuple(baseline_zoo) in (LEGACY_DEFAULT_BASELINE_ZOO, SHIPPED_DEFAULT_BASELINE_ZOO)
+    )
+    old_within_weight = ecology.get("within_deme_fitness_weight")
+    old_duplicate_weight = ecology.get("duplicate_fitness_weight")
+    legacy_default_weights = (
+        used_legacy_default_baselines
+        and (old_within_weight is None or (
+            isinstance(old_within_weight, (int, float))
+            and not isinstance(old_within_weight, bool)
+            and math.isclose(float(old_within_weight), 0.35, rel_tol=0.0, abs_tol=1e-12)
+        ))
+        and (old_duplicate_weight is None or (
+            isinstance(old_duplicate_weight, (int, float))
+            and not isinstance(old_duplicate_weight, bool)
+            and math.isclose(float(old_duplicate_weight), 0.65, rel_tol=0.0, abs_tol=1e-12)
+        ))
+    )
+
+    def set_missing(section: dict[str, Any], key: str, value: Any, path: str) -> None:
+        if key not in section:
+            section[key] = value
+            changes[path] = {"from": None, "to": value}
+
+    set_missing(biology, "load_homozygous_selection_cost", 0.04, "biology.load_homozygous_selection_cost")
+    set_missing(biology, "load_heterozygous_dominance", 0.1, "biology.load_heterozygous_dominance")
+    set_missing(ecology, "within_deme_fitness_weight", 0.15, "ecology.within_deme_fitness_weight")
+    if "duplicate_panel_fossil_min_hands" not in ecology:
+        combined_minimum = max(0, int(config.get("fossil_min_hands", 600)))
+        duplicate_fraction = min(1.0, max(0.0, float(ecology.get("duplicate_hand_fraction", 0.5))))
+        minimum_duplicate_hands = _default_duplicate_fossil_min_hands(
+            combined_minimum, duplicate_fraction, uses_shipped_default_baselines,
+        )
+        ecology["duplicate_panel_fossil_min_hands"] = minimum_duplicate_hands
+        changes["ecology.duplicate_panel_fossil_min_hands"] = {
+            "from": None, "to": minimum_duplicate_hands,
+        }
+    if "duplicate_fitness_weight" not in ecology:
+        ecology["duplicate_fitness_weight"] = 0.85
+        changes["ecology.duplicate_fitness_weight"] = {"from": None, "to": 0.85}
+    elif (
+        legacy_default_weights
+        and isinstance(ecology["duplicate_fitness_weight"], (int, float))
+        and not isinstance(ecology["duplicate_fitness_weight"], bool)
+        and math.isclose(float(ecology["duplicate_fitness_weight"]), 0.65, rel_tol=0.0, abs_tol=1e-12)
+    ):
+        ecology["duplicate_fitness_weight"] = 0.85
+        changes["ecology.duplicate_fitness_weight"] = {"from": 0.65, "to": 0.85}
+
+    if legacy_default_weights and old_within_weight is not None:
+        ecology["within_deme_fitness_weight"] = 0.15
+        changes["ecology.within_deme_fitness_weight"] = {"from": old_within_weight, "to": 0.15}
+
+    if (
+        isinstance(baseline_zoo, list)
+        and tuple(baseline_zoo) == LEGACY_DEFAULT_BASELINE_ZOO
+        and "limp-punisher" not in baseline_zoo
+    ):
+        baseline_zoo.append("limp-punisher")
+        changes["ecology.baseline_zoo"] = {
+            "from": list(LEGACY_DEFAULT_BASELINE_ZOO), "to": list(baseline_zoo),
+        }
+    return changes
+
+
+def _duplicate_fossil_min_hands(config: dict[str, Any]) -> int:
+    ecology = config.get("ecology", {})
+    if "duplicate_panel_fossil_min_hands" in ecology:
+        return max(0, int(ecology["duplicate_panel_fossil_min_hands"]))
+    return _default_duplicate_fossil_min_hands(
+        config.get("fossil_min_hands", 600), ecology.get("duplicate_hand_fraction", 0.5),
+        isinstance(ecology.get("baseline_zoo"), list)
+        and tuple(ecology["baseline_zoo"]) in (LEGACY_DEFAULT_BASELINE_ZOO, SHIPPED_DEFAULT_BASELINE_ZOO),
+    )
+
+
+def _effective_run_settings(config: dict[str, Any]) -> dict[str, Any]:
+    ecology = config.get("ecology", {})
+    settings = _effective_fitness_settings(ecology, biology=config.get("biology", {}))
+    settings["duplicate_panel_fossil_min_hands"] = _duplicate_fossil_min_hands(config)
+    return settings
 
 
 def _read_lineage_records(run_dir: Path, max_bytes: int | None = None) -> dict[str, dict[str, Any]]:
@@ -422,6 +542,186 @@ def _upgrade_duplicate_fitness_history(checkpoint: dict[str, Any]) -> None:
         individual.duplicate_hands_history = []
         individual.duplicate_noise_history = []
     checkpoint["duplicate_fitness_model_version"] = 1
+
+
+def _backfill_score_history_provenance(
+    checkpoint: dict[str, Any], run_dir: Path,
+) -> None:
+    """Backfill provenance from committed metrics and transfer records only."""
+    individuals = [
+        item for deme in checkpoint.get("population", []) if isinstance(deme, list)
+        for item in deme
+    ]
+    duplicate_needed = {
+        item.id for item in individuals
+        if len(getattr(item, "duplicate_ranking_history", []))
+        < min(len(getattr(item, "duplicate_score_history", [])), len(getattr(item, "duplicate_hands_history", [])))
+    }
+    within_needed = {
+        item.id for item in individuals
+        if len(getattr(item, "within_deme_ranking_history", []))
+        < min(
+            len(getattr(item, "within_deme_energy_history", item.energy_history)),
+            len(getattr(item, "within_deme_hands_history", item.hands_history)),
+        )
+    }
+    if not duplicate_needed and not within_needed:
+        return
+
+    offsets = checkpoint.get("output_offsets", {})
+    metric_rows_by_id: dict[str, list[dict[str, Any]]] = {identifier: [] for identifier in duplicate_needed}
+    metrics_offset = int(offsets.get("metrics.jsonl", 0))
+    metrics_path = run_dir / "metrics.jsonl"
+    if duplicate_needed and metrics_offset > 0 and metrics_path.is_file():
+        try:
+            with metrics_path.open("rb") as stream:
+                content = stream.read(metrics_offset)
+            for raw_line in content.splitlines():
+                try:
+                    row = json.loads(raw_line)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if not isinstance(row, dict) or not isinstance(row.get("generation"), int):
+                    continue
+                accounting = row.get("energy_accounting", {})
+                panel = accounting.get("duplicate_panel", {}) if isinstance(accounting, dict) else {}
+                hands_map = panel.get("hands_by_individual", {}) if isinstance(panel, dict) else {}
+                if not isinstance(hands_map, dict):
+                    continue
+                for identifier in duplicate_needed:
+                    hands = hands_map.get(identifier, 0)
+                    if isinstance(hands, (int, float)) and hands > 0:
+                        fitness = accounting.get("fitness_configuration", {}) if isinstance(accounting, dict) else {}
+                        metric_rows_by_id[identifier].append({
+                            "generation": int(row["generation"]), "hands": int(hands),
+                            "panel_id": row.get("training_panel_id") or fitness.get("panel_id"),
+                            "code_version": row.get("code_version"),
+                            "policy_code_version": row.get("policy_code_version"),
+                        })
+        except OSError:
+            pass
+
+    committed_events: list[dict[str, Any]] = []
+    events_offset = int(offsets.get("events.jsonl", 0))
+    events_path = run_dir / "events.jsonl"
+    if events_offset > 0 and events_path.is_file():
+        try:
+            with events_path.open("rb") as stream:
+                content = stream.read(events_offset)
+            for raw_line in content.splitlines():
+                try:
+                    row = json.loads(raw_line)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if isinstance(row, dict):
+                    committed_events.append(row)
+        except OSError:
+            committed_events = []
+
+    code_upgrades = sorted(
+        (
+            (int(event["generation"]), event.get("from_version"), event.get("to_version"))
+            for event in committed_events
+            if event.get("event") == "code_upgrade"
+            and isinstance(event.get("generation"), int)
+        ),
+        key=lambda item: item[0],
+    )
+
+    def code_version_for_generation(generation: int) -> str:
+        if not code_upgrades:
+            return "unknown"
+        version = code_upgrades[0][1]
+        for upgrade_generation, _, upgraded_version in code_upgrades:
+            if upgrade_generation > generation:
+                break
+            version = upgraded_version
+        return version if isinstance(version, str) and version else "unknown"
+
+    ambiguous_hgt_ids: set[str] = set()
+    ambiguous_hgt_all = False
+    for event in committed_events:
+        if event.get("event") != "horizontal_gene_transfer":
+            continue
+        parameters = event.get("parameters", {})
+        recipient = parameters.get("recipient") if isinstance(parameters, dict) else None
+        changed = parameters.get("strategy_phenotype_changed") if isinstance(parameters, dict) else None
+        if changed is False:
+            continue
+        if isinstance(recipient, str) and recipient:
+            if changed is not True:
+                ambiguous_hgt_ids.add(recipient)
+        elif changed is not True:
+            ambiguous_hgt_all = True
+
+    for individual in individuals:
+        if ambiguous_hgt_all or individual.id in ambiguous_hgt_ids:
+            # Older HGT records omit whether the expressed strategy changed.
+            # The historical scores cannot be tied safely to the present genome.
+            for name in (
+                "energy_history", "hands_history", "within_deme_energy_history",
+                "within_deme_hands_history", "within_deme_ranking_history",
+                "duplicate_score_history", "duplicate_panel_score_history",
+                "duplicate_hands_history", "duplicate_noise_history", "duplicate_ranking_history",
+            ):
+                setattr(individual, name, [])
+            individual.fitness = 1.0
+            continue
+
+        score_history = list(getattr(individual, "duplicate_score_history", []))
+        hands_history = [int(value) for value in getattr(individual, "duplicate_hands_history", [])]
+        n_duplicate = min(len(score_history), len(hands_history))
+        if n_duplicate:
+            score_history = score_history[-n_duplicate:]
+            hands_history = hands_history[-n_duplicate:]
+            individual.duplicate_score_history = score_history
+            individual.duplicate_hands_history = hands_history
+            individual.duplicate_noise_history = list(getattr(individual, "duplicate_noise_history", []))[-n_duplicate:]
+            individual.duplicate_panel_score_history = list(getattr(individual, "duplicate_panel_score_history", []))[-n_duplicate:]
+        provenance = list(getattr(individual, "duplicate_ranking_history", []))[-n_duplicate:] if n_duplicate else []
+        missing = max(0, n_duplicate - len(provenance))
+        if missing:
+            candidate_rows = metric_rows_by_id.get(individual.id, [])[-n_duplicate:]
+            exact_match = len(candidate_rows) == n_duplicate and [row["hands"] for row in candidate_rows] == hands_history
+            inferred: list[dict[str, Any]] = []
+            if exact_match:
+                for row in candidate_rows[:missing]:
+                    code_version = row.get("code_version")
+                    if not isinstance(code_version, str) or not code_version:
+                        code_version = code_version_for_generation(row["generation"])
+                    recovered = bool(row.get("panel_id")) and code_version != "unknown"
+                    inferred.append({
+                        **row, "code_version": code_version,
+                        **({} if recovered else {"provenance_recovered": False}),
+                    })
+            else:
+                inferred = [
+                    {
+                        "generation": None, "hands": hand, "panel_id": None,
+                        "code_version": "unknown", "policy_code_version": None,
+                        "provenance_recovered": False,
+                    }
+                    for hand in hands_history[:missing]
+                ]
+            individual.duplicate_ranking_history = inferred + provenance
+        elif n_duplicate:
+            individual.duplicate_ranking_history = provenance
+
+        within_energy = list(getattr(individual, "within_deme_energy_history", individual.energy_history))
+        within_hands = [int(value) for value in getattr(individual, "within_deme_hands_history", individual.hands_history)]
+        n_within = min(len(within_energy), len(within_hands))
+        within_provenance = list(getattr(individual, "within_deme_ranking_history", []))[-n_within:] if n_within else []
+        missing_within = max(0, n_within - len(within_provenance))
+        if missing_within:
+            placeholders = [
+                {
+                    "generation": None, "hands": hand, "panel_id": None,
+                    "code_version": "unknown", "policy_code_version": None,
+                    "provenance_recovered": False,
+                }
+                for hand in within_hands[:missing_within]
+            ]
+            individual.within_deme_ranking_history = placeholders + within_provenance
 
 
 def _min_mating_success(speciation: dict[str, Any]) -> float:
@@ -740,6 +1040,17 @@ def _training_panel_id(seats: list[dict[str, Any]]) -> str:
     return "panel-" + hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
+def _registered_baseline_names(ecology: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Return installed baseline names and the one supported pending name."""
+    configured = [name for name in ecology.get("baseline_zoo", []) if isinstance(name, str)]
+    available = set(BASELINE_NAMES)
+    unavailable = sorted(set(configured) - available)
+    unsupported = [name for name in unavailable if name not in PENDING_BASELINES]
+    if unsupported:
+        raise ValueError(f"Unknown baseline names in ecology.baseline_zoo: {', '.join(unsupported)}")
+    return [name for name in dict.fromkeys(configured) if name in available], unavailable
+
+
 def _training_panel_rotation_orders(
     seats: list[dict[str, Any]], run_seed: int, generation: int,
 ) -> dict[str, list[str]]:
@@ -804,13 +1115,23 @@ def _panel_category_counts(
 
 def _panel_lineups(
     panel_state: dict[str, Any], table_size: int, generation: int, deme_index: int,
+    run_seed: int = 0,
 ) -> list[list[dict[str, Any]]]:
     """Build the deme's per-seat opponent rotations with 1:3:1 six-max mix."""
     seats = panel_state.get("seats", [])
     by_id = {str(seat.get("id")): seat for seat in seats if isinstance(seat, dict)}
     orders = panel_state.get("rotation_orders")
     if not isinstance(orders, dict):
-        orders = _training_panel_rotation_orders(seats, 0, int(panel_state.get("last_refresh_generation", 0)))
+        orders = _training_panel_rotation_orders(
+            seats, run_seed, int(panel_state.get("last_refresh_generation", 0)),
+        )
+    orders = {
+        category: list(orders.get(category, []))
+        for category in ("baseline", "founder", "fossil")
+    }
+    seed_payload = f"evopoker-panel-season-permutation-v1:{run_seed}:{generation}:{deme_index}".encode()
+    season_seed = int.from_bytes(hashlib.sha256(seed_payload).digest()[:8], "big")
+    season_rng = random.Random(season_seed)
     opponent_count = max(0, int(table_size) - 1)
     rotations = max(1, int(table_size))
     lineups: list[list[dict[str, Any]]] = []
@@ -834,7 +1155,11 @@ def _panel_lineups(
                 seat = by_id.get(identifier)
                 if seat is not None:
                     opponents.append(dict(seat))
+        season_rng.shuffle(opponents)
         lineups.append(opponents)
+    # Reassign the six precomputed opponent sets to hero rotations each season.
+    # The returned mapping is shared by every candidate in this deme-season.
+    season_rng.shuffle(lineups)
     return lineups
 
 
@@ -842,6 +1167,7 @@ def _refresh_training_panel(
     checkpoint_state: dict[str, Any], ecology: dict[str, Any], generation: int,
     founder_pool: list[Individual] | None, fossils_path: Path | None, run_seed: int,
 ) -> dict[str, Any]:
+    configured_baseline_names, unavailable_baseline_names = _registered_baseline_names(ecology)
     existing = checkpoint_state.get("training_panel")
     refresh_every = max(1, int(ecology.get("duplicate_panel_refresh_generations", 25)))
     last_refresh = existing.get("last_refresh_generation") if isinstance(existing, dict) else None
@@ -860,9 +1186,12 @@ def _refresh_training_panel(
             )
         return existing
 
+    baseline_names = [
+        name for name in dict.fromkeys((*BASELINE_NAMES, *configured_baseline_names))
+    ]
     panel = [
         {"kind": "baseline", "id": f"training-baseline-{name}", "name": name}
-        for name in dict.fromkeys((*BASELINE_NAMES, *ecology.get("baseline_zoo", [])))
+        for name in baseline_names
     ]
     for founder in founder_pool or []:
         if not founder.founder or founder.founder.startswith("random-fallback:"):
@@ -889,9 +1218,10 @@ def _refresh_training_panel(
         "version": TRAINING_PANEL_FORMAT_VERSION,
         "last_refresh_generation": generation,
         "seats": panel,
-        "baseline_count": len(BASELINE_NAMES),
+        "baseline_count": len(baseline_names),
         "founder_count": sum(1 for seat in panel if seat["id"].startswith("training-founder-")),
         "fossil_count": sum(1 for seat in panel if seat["id"].startswith("training-fossil-")),
+        "unavailable_baseline_names": unavailable_baseline_names,
     }
     refreshed["panel_id"] = _training_panel_id(panel)
     refreshed["rotation_orders"] = _training_panel_rotation_orders(panel, run_seed, generation)
@@ -947,15 +1277,36 @@ def _mean_sd(values: list[float]) -> tuple[float, float]:
     return mean, math.sqrt(max(0.0, variance))
 
 
+def _align_ranking_provenance(
+    provenance: list[dict[str, Any]], hands_history: list[int],
+) -> list[dict[str, Any]]:
+    """Pad missing historical metadata at the front before new scores append."""
+    if not hands_history:
+        return []
+    provenance = provenance[-len(hands_history):]
+    missing = len(hands_history) - len(provenance)
+    placeholders = [
+        {
+            "generation": None, "hands": int(hands), "panel_id": None,
+            "code_version": "unknown", "policy_code_version": None,
+            "provenance_recovered": False,
+        }
+        for hands in hands_history[:missing]
+    ]
+    return placeholders + provenance
+
+
 def play_season(
     demes: list[list[Individual]], climate_values: dict[str, Any], ecology: dict[str, Any],
     rng: random.Random, play_table: Callable[..., Any] | None = None, workers: int = 1,
     *, generation: int = 0, founder_pool: list[Individual] | None = None,
     fossils_path: Path | None = None, run_seed: int = 0,
     checkpoint_state: dict[str, Any] | None = None,
+    fossil_min_hands: int = 600,
+    biology: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     table_size = int(climate_values["table_size"])
-    base_names = list(ecology.get("baseline_zoo", []))
+    base_names, unavailable_baseline_names = _registered_baseline_names(ecology)
     adult_demes = [[individual for individual in deme if individual.age >= 1] for deme in demes]
     tables_per_individual = max(1, int(ecology.get("tables_per_individual_per_season", 3)))
     base_hands_per_table = max(0, int(ecology.get("hands_per_table", 100)))
@@ -1083,7 +1434,7 @@ def play_season(
             for rotation in range(table_size)
         ]
         for deme_index, adults in enumerate(adult_demes):
-            opponent_lineups = _panel_lineups(panel_state, table_size, generation, deme_index)
+            opponent_lineups = _panel_lineups(panel_state, table_size, generation, deme_index, run_seed)
             for candidate in adults:
                 for rotation, rotation_hands in enumerate(hands_by_rotation):
                     opponents = []
@@ -1151,9 +1502,18 @@ def play_season(
         if total_hands > 0:
             within_energy_history = list(getattr(individual, "within_deme_energy_history", individual.energy_history))
             within_hands_history = list(getattr(individual, "within_deme_hands_history", individual.hands_history))
+            within_ranking_history = _align_ranking_provenance(
+                list(getattr(individual, "within_deme_ranking_history", [])),
+                [int(value) for value in within_hands_history],
+            )
             if normal_hands > 0:
                 within_energy_history.append(individual.energy)
                 within_hands_history.append(normal_hands)
+                within_ranking_history.append({
+                    "generation": int(generation), "hands": normal_hands,
+                    "panel_id": None, "code_version": CODE_VERSION,
+                    "policy_code_version": _policy_code_version(),
+                })
             total_energy = individual.energy + duplicate_net_by_individual.get(individual.id, 0.0)
             individual.energy_history.append(total_energy)
             individual.hands_history.append(total_hands)
@@ -1161,6 +1521,7 @@ def play_season(
             del individual.hands_history[:-history_limit]
             setattr(individual, "within_deme_energy_history", within_energy_history[-history_limit:])
             setattr(individual, "within_deme_hands_history", within_hands_history[-history_limit:])
+            setattr(individual, "within_deme_ranking_history", within_ranking_history[-history_limit:])
 
     duplicate_noise_floor = max(0.0, float(ecology.get("duplicate_noise_floor_sd_per_200_hands", 5.0)))
     duplicate_noise_by_deme = _paired_noise_sd_by_deme(duplicate_blocks_by_deme, duplicate_noise_floor)
@@ -1176,18 +1537,41 @@ def play_season(
             absolute_history = list(getattr(individual, "duplicate_panel_score_history", []))
             hands_history = list(getattr(individual, "duplicate_hands_history", []))
             noise_history = list(getattr(individual, "duplicate_noise_history", []))
+            ranking_history = _align_ranking_provenance(
+                list(getattr(individual, "duplicate_ranking_history", [])),
+                [int(value) for value in hands_history],
+            )
             score_history.append(centered_score)
             absolute_history.append(absolute_score)
             hands_history.append(hands)
             noise_history.append(noise_sd)
+            ranking_history.append({
+                "generation": int(generation), "hands": hands,
+                "panel_id": panel_state.get("panel_id") if panel_state else None,
+                "code_version": CODE_VERSION,
+                "policy_code_version": _policy_code_version(),
+            })
             setattr(individual, "duplicate_score_history", score_history[-history_limit:])
             setattr(individual, "duplicate_panel_score_history", absolute_history[-history_limit:])
             setattr(individual, "duplicate_hands_history", hands_history[-history_limit:])
             setattr(individual, "duplicate_noise_history", noise_history[-history_limit:])
+            setattr(individual, "duplicate_ranking_history", ranking_history[-history_limit:])
 
     def bb_per_100(bb: float, hands: int) -> float | None:
         return 100.0 * bb / hands if hands else None
 
+    fitness_configuration = _effective_fitness_settings(ecology, duplicate_share, biology)
+    nominal_duplicate_share = min(1.0, max(0.0, float(ecology.get("duplicate_hand_fraction", 0.5))))
+    fitness_configuration["duplicate_panel_fossil_min_hands"] = max(
+        0, int(ecology.get(
+            "duplicate_panel_fossil_min_hands",
+            _default_duplicate_fossil_min_hands(
+                fossil_min_hands, nominal_duplicate_share,
+                isinstance(ecology.get("baseline_zoo"), list)
+                and tuple(ecology["baseline_zoo"]) in (LEGACY_DEFAULT_BASELINE_ZOO, SHIPPED_DEFAULT_BASELINE_ZOO),
+            ),
+        )),
+    )
     accounting = {
         "baseline_bots": {
             "net_bb": baseline_net_bb, "seats": baseline_seats,
@@ -1208,7 +1592,7 @@ def play_season(
         "visitor_net_bb_by_home_deme": visitor_net_by_home_deme,
         "visitor_net_bb_by_host_deme": visitor_net_by_host_deme,
         "fitness_configuration": {
-            **_effective_fitness_settings(ecology, duplicate_share),
+            **fitness_configuration,
             "duplicate_noise_sd_per_200_hands": duplicate_noise_by_deme,
             "duplicate_panel_refresh_generations": int(ecology.get("duplicate_panel_refresh_generations", 25)),
             "duplicate_panel_fossil_min_age": int(ecology.get("duplicate_panel_fossil_min_age", 25)),
@@ -1218,6 +1602,7 @@ def play_season(
         },
         "duplicate_panel": {
             "baseline_count": int(panel_state.get("baseline_count", 0)) if panel_state else 0,
+            "unavailable_baseline_names": unavailable_baseline_names,
             "founder_count": int(panel_state.get("founder_count", 0)) if panel_state else 0,
             "fossil_count": int(panel_state.get("fossil_count", 0)) if panel_state else 0,
             "panel_id": panel_state.get("panel_id") if panel_state else None,
@@ -1241,13 +1626,15 @@ def play_season(
     duplicate_prior = max(0.0, float(ecology.get("duplicate_selection_prior_variance", 1000.0)))
     duplicate_fallback_noise = max(0.0, float(ecology.get("duplicate_selection_noise_fallback_sd_per_200_hands", 65.0)))
     scale = max(1e-9, float(ecology.get("fitness_transform_scale_bb_per_100", 50.0)))
-    within_weight = max(0.0, float(ecology.get("within_deme_fitness_weight", 0.35)))
-    duplicate_weight = max(0.0, float(ecology.get("duplicate_fitness_weight", 0.65)))
+    within_weight = max(0.0, float(ecology.get("within_deme_fitness_weight", 0.15)))
+    duplicate_weight = max(0.0, float(ecology.get("duplicate_fitness_weight", 0.85)))
     fitness_components = []
     all_duplicate_scores = []
     for deme_index, deme in enumerate(demes):
         ecology_scores = []
         duplicate_scores = []
+        weighted_ecology_contributions = []
+        weighted_duplicate_contributions = []
         combined_scores = []
         fitness_values = []
         for individual in deme:
@@ -1269,7 +1656,11 @@ def play_season(
             weight_total = sum(active_weights)
             if weight_total <= 0.0:
                 individual.fitness = 1.0
+                weighted_ecology_contributions.append(0.0)
+                weighted_duplicate_contributions.append(0.0)
                 continue
+            weighted_ecology_contributions.append(active_weights[0] * ecology_score / weight_total)
+            weighted_duplicate_contributions.append(active_weights[1] * duplicate_score / weight_total)
             combined_score = (
                 active_weights[0] * ecology_score + active_weights[1] * duplicate_score
             ) / weight_total
@@ -1283,6 +1674,8 @@ def play_season(
             fitness_values.append(individual.fitness)
         ecology_mean, ecology_sd = _mean_sd(ecology_scores)
         duplicate_mean, duplicate_sd = _mean_sd(duplicate_scores)
+        _, weighted_ecology_sd = _mean_sd(weighted_ecology_contributions)
+        _, weighted_duplicate_sd = _mean_sd(weighted_duplicate_contributions)
         combined_mean, combined_sd = _mean_sd(combined_scores)
         fitness_mean, _ = _mean_sd(fitness_values)
         fitness_components.append({
@@ -1292,11 +1685,13 @@ def play_season(
                 "weight": within_weight,
                 "mean_shrunk_bb_per_100": ecology_mean if ecology_scores else None,
                 "sd_shrunk_bb_per_100": ecology_sd if ecology_scores else None,
+                "weighted_marginal_sd_bb_per_100": weighted_ecology_sd if ecology_scores else None,
             },
             "duplicate": {
                 "weight": duplicate_weight,
                 "mean_shrunk_bb_per_100": duplicate_mean if duplicate_scores else None,
                 "sd_shrunk_bb_per_100": duplicate_sd if duplicate_scores else None,
+                "weighted_marginal_sd_bb_per_100": weighted_duplicate_sd if duplicate_scores else None,
                 "noise_sd_per_200_hands": duplicate_noise_by_deme[deme_index],
                 "panel_absolute_mean_bb_per_100": absolute_duplicate_mean_by_deme[deme_index],
             },
@@ -1345,8 +1740,8 @@ def _individual_combined_score(individual: Individual, ecology: dict[str, Any]) 
         return ecology_score
     if not has_ecology:
         return duplicate_score
-    within_weight = max(0.0, float(ecology.get("within_deme_fitness_weight", 0.35)))
-    duplicate_weight = max(0.0, float(ecology.get("duplicate_fitness_weight", 0.65)))
+    within_weight = max(0.0, float(ecology.get("within_deme_fitness_weight", 0.15)))
+    duplicate_weight = max(0.0, float(ecology.get("duplicate_fitness_weight", 0.85)))
     weight_total = within_weight + duplicate_weight
     if weight_total <= 0.0:
         return 0.0
@@ -1366,8 +1761,62 @@ def _fossil_score(individual: Individual, ecology: dict[str, Any]) -> float:
     )
 
 
-def _selection_parent_snapshot(demes: list[list[Individual]], ecology: dict[str, Any]) -> list[dict[str, Any]]:
+def _fossil_ranking_provenance(
+    individual: Individual, ecology: dict[str, Any],
+) -> dict[str, Any]:
+    """Describe the exact season observations used by this fossil score."""
+    duplicate_source = _duplicate_fossil_score(individual, ecology) is not None
+    if duplicate_source:
+        source = "centered_duplicate"
+        scores = list(getattr(individual, "duplicate_score_history", []))
+        hands = list(getattr(individual, "duplicate_hands_history", []))
+        history = list(getattr(individual, "duplicate_ranking_history", []))
+    else:
+        source = "within_deme"
+        scores = list(getattr(individual, "within_deme_energy_history", individual.energy_history))
+        hands = list(getattr(individual, "within_deme_hands_history", individual.hands_history))
+        history = list(getattr(individual, "within_deme_ranking_history", []))
+
+    observations = []
+    for index, (_, raw_hands) in enumerate(zip(scores, hands)):
+        observation_hands = max(0, int(raw_hands))
+        if observation_hands <= 0:
+            continue
+        metadata = dict(history[index]) if index < len(history) and isinstance(history[index], dict) else {}
+        observations.append({
+            "generation": metadata.get("generation"),
+            "hands": observation_hands,
+            "panel_id": metadata.get("panel_id"),
+            "code_version": metadata.get("code_version", "unknown"),
+            "policy_code_version": metadata.get("policy_code_version"),
+            **({"provenance_recovered": False} if metadata.get("provenance_recovered") is False else {}),
+        })
+    panel_ids = list(dict.fromkeys(
+        item["panel_id"] for item in observations if isinstance(item.get("panel_id"), str)
+    ))
+    code_versions = list(dict.fromkeys(
+        str(item["code_version"]) for item in observations if item.get("code_version")
+    ))
+    policy_versions = list(dict.fromkeys(
+        str(item["policy_code_version"]) for item in observations if item.get("policy_code_version")
+    ))
+    return {
+        "source": source,
+        "hands": sum(item["hands"] for item in observations),
+        "seasons": len(observations),
+        "panel_ids": panel_ids,
+        "code_versions": code_versions,
+        "policy_code_versions": policy_versions,
+        "observations": observations,
+    }
+
+
+def _selection_parent_snapshot(
+    demes: list[list[Individual]], ecology: dict[str, Any],
+    biology: dict[str, Any] | None = None, mutagen_multiplier: float = 1.0,
+) -> list[dict[str, Any]]:
     """Capture selection traits before reproduction mutates survivor ages."""
+    base_mutation_rate = max(0.0, float((biology or {}).get("base_mutation_rate", 0.0008)))
     snapshot = []
     for individual in sorted(
         (item for deme in demes for item in deme if item.age >= 1),
@@ -1382,6 +1831,12 @@ def _selection_parent_snapshot(demes: list[list[Individual]], ecology: dict[str,
             "poker_score": _individual_combined_score(individual, ecology),
             "fecundity": traits["lh_fecundity"],
             "selfing": traits["lh_selfing"],
+            "load_homozygous_loci": float(load_homozygous_locus_count(individual.genome)),
+            "load_heterozygous_loci": float(load_heterozygous_locus_count(individual.genome)),
+            "expressed_mutation_rate": (
+                base_mutation_rate * mutation_multiplier(individual.genome)
+                * max(0.0, float(mutagen_multiplier))
+            ),
         })
     return snapshot
 
@@ -1413,6 +1868,21 @@ def _reproduction_metrics(
     fecundity_by_id = {item["individual"]: item["fecundity"] for item in parent_snapshot}
     selfing_by_id = {item["individual"]: item["selfing"] for item in parent_snapshot}
     age_by_id = {item["individual"]: item["age"] for item in parent_snapshot}
+    has_load_predictor = any("load_homozygous_loci" in item for item in parent_snapshot)
+    has_heterozygous_load_predictor = any("load_heterozygous_loci" in item for item in parent_snapshot)
+    has_mutation_predictor = any("expressed_mutation_rate" in item for item in parent_snapshot)
+    load_by_id = {
+        item["individual"]: float(item.get("load_homozygous_loci", 0.0))
+        for item in parent_snapshot
+    } if has_load_predictor else {}
+    heterozygous_load_by_id = {
+        item["individual"]: float(item.get("load_heterozygous_loci", 0.0))
+        for item in parent_snapshot
+    } if has_heterozygous_load_predictor else {}
+    mutation_rate_by_id = {
+        item["individual"]: float(item.get("expressed_mutation_rate", 0.0))
+        for item in parent_snapshot
+    } if has_mutation_predictor else {}
 
     def covariance(values: dict[str, float]) -> float:
         if not parent_snapshot:
@@ -1436,6 +1906,12 @@ def _reproduction_metrics(
         "selfing": selfing_by_id,
         "age": age_by_id,
     }
+    if has_load_predictor:
+        traits["load_homozygous_loci"] = load_by_id
+    if has_heterozygous_load_predictor:
+        traits["load_heterozygous_loci"] = heterozygous_load_by_id
+    if has_mutation_predictor:
+        traits["expressed_mutation_rate"] = mutation_rate_by_id
     differential_numerators = {name: 0.0 for name in traits}
     differential_denominators = {name: 0.0 for name in traits}
     gradient_demes = 0
@@ -1513,19 +1989,26 @@ def _reproduction_metrics(
     unidentifiable_predictors = [
         name for name in trait_names if standardized_gradients[name] is None
     ]
+    selection_differentials = {
+        "parent_count": len(parent_snapshot),
+        "covariance_offspring_count_poker_score": covariance(score_by_id),
+        "covariance_offspring_count_fecundity": covariance(fecundity_by_id),
+        "covariance_offspring_count_selfing": covariance(selfing_by_id),
+        "covariance_offspring_count_age": covariance(age_by_id),
+    }
+    if has_load_predictor:
+        selection_differentials["covariance_offspring_count_load_homozygous_loci"] = covariance(load_by_id)
+    if has_heterozygous_load_predictor:
+        selection_differentials["covariance_offspring_count_load_heterozygous_loci"] = covariance(heterozygous_load_by_id)
+    if has_mutation_predictor:
+        selection_differentials["covariance_offspring_count_expressed_mutation_rate"] = covariance(mutation_rate_by_id)
     return {
         "offspring_count": len(children),
         "selfed_offspring_count": selfed,
         "selfed_offspring_fraction": selfed / len(children) if children else 0.0,
         "offspring_count_distribution": {str(key): count_distribution[key] for key in sorted(count_distribution)},
         "offspring_counts_by_parent": counts_by_parent,
-        "selection_differentials": {
-            "parent_count": len(parent_snapshot),
-            "covariance_offspring_count_poker_score": covariance(score_by_id),
-            "covariance_offspring_count_fecundity": covariance(fecundity_by_id),
-            "covariance_offspring_count_selfing": covariance(selfing_by_id),
-            "covariance_offspring_count_age": covariance(age_by_id),
-        },
+        "selection_differentials": selection_differentials,
         "standardized_selection_differentials": {
             **standardized_differentials,
             "pooled_deme_count": gradient_demes,
@@ -1606,12 +2089,19 @@ def _append_generation_outputs(
     count = int(config.get("fossil_count", 3))
     ecology = config.get("ecology", {})
     minimum_hands = max(0, int(config.get("fossil_min_hands", 600)))
-    eligible = [
-        x for deme in demes for x in deme
-        if x.energy_history and sum(x.hands_history) >= minimum_hands
-    ]
-    champions = sorted(eligible, key=lambda x: _fossil_score(x, ecology), reverse=True)[:max(0, count)]
-    for individual in champions:
+    minimum_duplicate_hands = _duplicate_fossil_min_hands(config)
+    eligible: list[tuple[Individual, dict[str, Any]]] = []
+    for individual in (x for deme in demes for x in deme):
+        if not individual.energy_history:
+            continue
+        ranking_provenance = _fossil_ranking_provenance(individual, ecology)
+        threshold = minimum_duplicate_hands if ranking_provenance["source"] == "centered_duplicate" else minimum_hands
+        if ranking_provenance["hands"] >= threshold:
+            eligible.append((individual, ranking_provenance))
+    champions = sorted(
+        eligible, key=lambda pair: _fossil_score(pair[0], ecology), reverse=True,
+    )[:max(0, count)]
+    for individual, ranking_provenance in champions:
         expressed = individual.phenotype()
         total_hands = sum(individual.hands_history)
         mean_bb_per_100 = 100.0 * sum(individual.energy_history) / max(1, total_hands)
@@ -1619,10 +2109,16 @@ def _append_generation_outputs(
         _json_line(run_dir / "fossils.jsonl", {
             "generation": generation, "id": individual.id,
             "run_seed": run_seed, "run_id": run_id,
-            "effective_fitness_settings": metrics.get("effective_fitness_settings", _effective_fitness_settings(ecology)),
+            "effective_fitness_settings": metrics.get("effective_fitness_settings", _effective_run_settings(config)),
             "policy_code_version": metrics.get("policy_code_version", _policy_code_version()),
             "training_panel_id": metrics.get("training_panel_id"),
             "shrunk_score": shrunk_score, "hands": total_hands,
+            "ranking_hands": ranking_provenance["hands"],
+            "ranking_seasons": ranking_provenance["seasons"],
+            "ranking_panel_ids": ranking_provenance["panel_ids"],
+            "ranking_code_versions": ranking_provenance["code_versions"],
+            "ranking_policy_code_versions": ranking_provenance["policy_code_versions"],
+            "ranking_provenance": ranking_provenance,
             "multi_season_energy": sum(individual.energy_history) / max(1, len(individual.energy_history)),
             "multi_season_energy_stats": {
                 "seasons": len(individual.energy_history),
@@ -1676,10 +2172,9 @@ def _initial_checkpoint(
 def _save_run_metadata(
     run_dir: Path, config: dict[str, Any], seed: int, run_id: str | None = None,
 ) -> None:
-    ecology = config.get("ecology", {})
     payload = {
         "seed": seed, "config": config, "format": 2,
-        "effective_fitness_settings": _effective_fitness_settings(ecology),
+        "effective_fitness_settings": _effective_run_settings(config),
         "policy_code_version": _policy_code_version(),
     }
     if run_id is not None:
@@ -1757,6 +2252,8 @@ def resume_run(
                 checkpoint = pickle.load(stream)
         except Exception as exc:
             raise RuntimeError(f"Cannot resume {directory}: checkpoint.pkl cannot be read") from exc
+        if metadata is not None:
+            metadata = _recover_interrupted_config_migration(checkpoint, metadata)
         _validate_checkpoint(checkpoint, directory, metadata, validate_instance_schema=False)
         if readable_metadata_seed is not None and readable_metadata_seed != checkpoint["seed"]:
             raise RuntimeError(f"Cannot resume {directory}: readable run.json seed conflicts with checkpoint provenance")
@@ -1805,13 +2302,22 @@ def resume_run(
             )
         ]
         _upgrade_duplicate_fitness_history(checkpoint)
+        old_code_version = str(checkpoint.get("code_version") or "6aeae03")
+        _backfill_score_history_provenance(checkpoint, directory)
+        config_default_changes = (
+            _apply_resume_config_defaults(checkpoint["config"])
+            if old_code_version != CODE_VERSION else {}
+        )
+        if metadata is not None:
+            # The checkpoint remains authoritative; account for this release's
+            # intentional default migration during the second identity check.
+            metadata["config"] = json.loads(json.dumps(checkpoint["config"]))
         if generations is not None:
             checkpoint["config"]["generations"] = int(generations)
         if workers is not None:
             checkpoint["config"].setdefault("runtime", {})["workers"] = min(2, max(1, int(workers)))
         if checkpoint.get("individual_schema_version") in (None, 1):
             checkpoint["individual_schema_version"] = INDIVIDUAL_SCHEMA_VERSION
-        old_code_version = str(checkpoint.get("code_version") or "6aeae03")
         checkpoint["code_version"] = CODE_VERSION
         _validate_checkpoint(checkpoint, directory, metadata)
 
@@ -1826,6 +2332,8 @@ def resume_run(
                 "generation": int(checkpoint["next_generation"]),
                 "from_version": old_code_version,
                 "to_version": CODE_VERSION,
+                "config_defaults_applied": config_default_changes,
+                "effective_fitness_settings": _effective_run_settings(checkpoint["config"]),
             })
         checkpoint["output_offsets"] = _offsets(directory)
         # Commit mutable run settings before publishing them in run.json. If a
@@ -1834,7 +2342,7 @@ def resume_run(
         _write_json_atomic(directory / "run.json", {
             "seed": checkpoint["seed"], "run_id": checkpoint["run_id"],
             "config": checkpoint["config"], "format": 2,
-            "effective_fitness_settings": _effective_fitness_settings(checkpoint["config"].get("ecology", {})),
+            "effective_fitness_settings": _effective_run_settings(checkpoint["config"]),
             "policy_code_version": _policy_code_version(),
         })
         _continue(checkpoint, directory, play_table, workers)
@@ -1871,6 +2379,31 @@ def _run_identity_config(config: dict[str, Any]) -> dict[str, Any]:
         if not runtime:
             identity.pop("runtime", None)
     return identity
+
+
+def _recover_interrupted_config_migration(
+    checkpoint: dict[str, Any], metadata: dict[str, Any],
+) -> dict[str, Any]:
+    """Accept run.json from immediately before an atomically saved upgrade.
+
+    A resume commits its checkpoint before replacing run.json. If that final
+    replace is interrupted, only the known default migration may explain the
+    identity mismatch; any custom or unrelated config difference still fails.
+    """
+    if (
+        checkpoint.get("code_version") != CODE_VERSION
+        or not isinstance(checkpoint.get("config"), dict)
+        or not isinstance(metadata.get("config"), dict)
+        or _run_identity_config(checkpoint["config"]) == _run_identity_config(metadata["config"])
+    ):
+        return metadata
+    migrated_config = json.loads(json.dumps(metadata["config"]))
+    changes = _apply_resume_config_defaults(migrated_config)
+    if changes and _run_identity_config(migrated_config) == _run_identity_config(checkpoint["config"]):
+        recovered = dict(metadata)
+        recovered["config"] = migrated_config
+        return recovered
+    return metadata
 
 
 def _validate_checkpoint(
@@ -2020,6 +2553,8 @@ def _continue_generations(checkpoint: dict[str, Any], run_dir: Path, play_table:
             generation=generation, founder_pool=checkpoint.get("founder_pool", []),
             fossils_path=run_dir / "fossils.jsonl", run_seed=int(checkpoint["seed"]),
             checkpoint_state=checkpoint,
+            fossil_min_hands=int(config.get("fossil_min_hands", 600)),
+            biology=config.get("biology", {}),
         )
         speciation = config.get("speciation", {})
         speciation_diagnostics = detect_species(
@@ -2041,19 +2576,26 @@ def _continue_generations(checkpoint: dict[str, Any], run_dir: Path, play_table:
         )
         metrics["energy_accounting"] = energy_accounting
         effective_settings = energy_accounting.get("fitness_configuration", {})
+        effective_settings.update(_effective_fitness_settings(
+            ecology, effective_settings.get("duplicate_hand_fraction"), config.get("biology", {}),
+        ))
+        effective_settings["duplicate_panel_fossil_min_hands"] = _duplicate_fossil_min_hands(config)
         metrics["effective_fitness_settings"] = {
             key: effective_settings[key]
             for key in (
-                "selection_enabled", "selection_strength",
+                "selection_enabled", "load_selection_active", "selection_strength",
                 "duplicate_hand_fraction", "within_deme_fitness_weight",
                 "duplicate_fitness_weight", "fitness_transform_scale_bb_per_100",
                 "selection_prior_variance", "selection_noise_sd_per_200_hands",
                 "duplicate_selection_prior_variance",
                 "duplicate_selection_noise_fallback_sd_per_200_hands",
                 "duplicate_noise_floor_sd_per_200_hands",
+                "load_homozygous_selection_cost", "load_heterozygous_dominance",
+                "duplicate_panel_fossil_min_hands",
             )
             if key in effective_settings
         }
+        metrics["code_version"] = CODE_VERSION
         metrics["policy_code_version"] = _policy_code_version()
         metrics["training_panel_id"] = effective_settings.get("panel_id")
         metrics["training_panel_seat_ids_played_by_deme"] = energy_accounting.get(
@@ -2093,7 +2635,9 @@ def _continue_generations(checkpoint: dict[str, Any], run_dir: Path, play_table:
         metrics["species_extinctions"] = sum(1 for event in event_logs if event.get("generation") == generation and event.get("event") == "species_extinction")
         event_lineage = [_lineage_record(x) for deme in population for x in deme if x.id not in pre_event_ids]
         # Current event-affected capacities are used during selection/regrowth.
-        parent_snapshot = _selection_parent_snapshot(population, ecology)
+        parent_snapshot = _selection_parent_snapshot(
+            population, ecology, config.get("biology", {}), mutagen,
+        )
         next_population, next_id, children = reproduce_generation(
             population, capacities, generation, rng, config, next_id, mutagen,
         )

@@ -7,6 +7,7 @@ from evopoker.cards import parse_card
 from evopoker.engine import play_hand
 from evopoker.policy import (GenomePolicy, _facing_cbet, _postflop_in_position,
                               _cached_preflop_call_equity,
+                              _postflop_all_in_river_scenarios,
                               _postflop_call_is_terminal, _postflop_call_min_equity,
                               _post_call_effective_spr, _postflop_call_threshold,
                               _postflop_pot_odds, _postflop_spr)
@@ -48,6 +49,156 @@ def _observation(**changes):
 
 
 class PolicyRegressionTests(unittest.TestCase):
+    def test_open_limp_gene_is_first_in_only_and_overlimps_use_call_gene(self):
+        genes = dict(REFERENCE_GENES, pf_open_late=1.0, pf_limp=1.0,
+                     pf_call_vs_raise=0.14, ada_mix_temperature=0.0,
+                     pf_open_size=0.2)
+        policy = GenomePolicy(genes)
+        first_in = _observation(
+            street="preflop", hole=_cards("As Ah"), board=(), position="BTN",
+            call_amount=1.0, pot=1.5, stack=99.0, total_contribution=1.0,
+            current_bet=1.0, min_raise_to=2.0, max_raise_to=100.0,
+            action_history=(), can_raise=True)
+        open_limp = policy._preflop_action(first_in, random.Random(1))
+        self.assertEqual(open_limp["action"], "call")
+
+        overlimp_policy = GenomePolicy(dict(genes, pf_open_late=0.0))
+        behind_limper = dict(first_in, hole=_cards("7s 6s"),
+                             action_history=({"street": "preflop", "action": "call"},))
+        self.assertEqual(overlimp_policy._preflop_action(behind_limper, random.Random(1))["action"],
+                         "fold")
+        overlimp_policy.phenotype["pf_call_vs_raise"] = 0.15
+        self.assertEqual(overlimp_policy._preflop_action(behind_limper, random.Random(1))["action"],
+                         "call")
+
+        # A qualifying hand in a limped pot isolates larger than its first-in open.
+        iso = policy._preflop_action(dict(first_in, action_history=(
+            {"street": "preflop", "action": "call"},)), random.Random(1))
+        self.assertEqual(iso["action"], "raise")
+        self.assertAlmostEqual(iso["raise_to"], 3.6)
+
+    def test_sb_overlimp_uses_blind_defense_gene(self):
+        obs = _observation(
+            street="preflop", hole=_cards("7s 6s"), board=(), position="SB",
+            call_amount=1.0, pot=2.5, stack=99.0, total_contribution=0.5,
+            current_bet=1.0, min_raise_to=2.0, max_raise_to=100.0,
+            action_history=({"street": "preflop", "action": "call"},), can_raise=True)
+        genes = dict(REFERENCE_GENES, pf_open_sb=0.0, pf_bb_defend=0.0,
+                     pf_call_vs_raise=1.0, pf_short_jam=0.0)
+        policy = GenomePolicy(genes)
+        self.assertEqual(policy._preflop_action(obs, random.Random(2))["action"], "fold")
+        policy.phenotype["pf_bb_defend"] = 1.0
+        self.assertEqual(policy._preflop_action(obs, random.Random(2))["action"], "call")
+
+    def test_limped_pot_keeps_short_stack_jams_and_calls_when_raise_is_closed(self):
+        obs = _observation(
+            street="preflop", hole=_cards("7s 7d"), board=(), position="BTN",
+            call_amount=1.0, pot=2.5, stack=11.0, total_contribution=1.0,
+            current_bet=1.0, min_raise_to=2.0, max_raise_to=12.0,
+            action_history=({"street": "preflop", "action": "call"},), can_raise=True)
+        genes = dict(REFERENCE_GENES, pf_open_late=0.0, pf_short_jam=0.0)
+        policy = GenomePolicy(genes)
+        self.assertNotEqual(policy._preflop_action(obs, random.Random(2))["action"], "all_in")
+        policy.phenotype["pf_short_jam"] = 1.0
+        self.assertEqual(policy._preflop_action(obs, random.Random(2))["action"], "all_in")
+
+        deep = dict(obs, stack=99.0, total_contribution=1.0, can_raise=False)
+        policy.phenotype["pf_open_late"] = 1.0
+        self.assertEqual(policy._preflop_action(deep, random.Random(2))["action"], "call")
+
+    def test_all_in_river_prices_pending_fold_and_call_cases(self):
+        players = [
+            {"id": "hero", "in_hand": True, "all_in": False, "stack": 10.0,
+             "contribution": 0.0, "round_contribution": 0.0},
+            {"id": "bettor", "in_hand": True, "all_in": True, "stack": 0.0,
+             "contribution": 10.0, "round_contribution": 10.0},
+            {"id": "pending", "in_hand": True, "all_in": False, "stack": 90.0,
+             "contribution": 0.0, "round_contribution": 0.0},
+        ]
+        obs = _observation(
+            street="river", hole=_cards("2c 2d"), board=_cards("As Ah Ad Ac 2s"),
+            seat_id="hero", call_amount=10.0, stack=10.0, pot=10.0,
+            total_contribution=0.0, current_bet=10.0, active_opponents=2,
+            players=players, can_raise=False,
+            opponent_stats={
+                "bettor": {"hands": 100, "vpip": 0.05, "pfr": 0.15},
+                "pending": {"hands": 100, "faced_bet": 4,
+                            "folds_to_bet": 1, "fold_to_bet": 0.25,
+                            "vpip": 0.9, "pfr": 0.8},
+            },
+            action_history=())
+        scenarios = _postflop_all_in_river_scenarios(obs, 10.0)
+        self.assertIsNotNone(scenarios)
+        self.assertTrue(_postflop_call_is_terminal(obs))
+        call_probability = 1.0 - (1.0 + 8 * 0.5) / 12.0
+        expected_eligible_pot = 20.0 + 10.0 * call_probability
+        self.assertAlmostEqual(_postflop_pot_odds(obs), 10.0 / expected_eligible_pot)
+
+        seen_ranges = []
+
+        def case_equity(_hole, _board, opponents, _range, _draw_respect):
+            seen_ranges.append(_range)
+            return 0.60 if opponents == 1 else 0.20
+
+        genes = dict(REFERENCE_GENES, post_call_margin=1.0,
+                     post_commit_spr=0.0, post_raise_threshold=1.0,
+                     agg_float=0.0, agg_semibluff=0.0, agg_river_bluff=0.0,
+                     ada_mix_temperature=1.0, ada_model_weight=1.0)
+        with patch("evopoker.policy.postflop_equity", side_effect=case_equity):
+            policy = GenomePolicy(genes)
+            expected_equity = policy._equity_for_call_observation(obs)
+            self.assertLess(expected_equity, _postflop_pot_odds(obs))
+            expected_bettor_range = (0.28 - 0.05) * 2.2 + (0.15 - 0.10) * 0.35
+            self.assertTrue(seen_ranges)
+            self.assertTrue(all(abs(value - expected_bettor_range) < 1e-9
+                                for value in seen_ranges))
+            self.assertEqual(policy._postflop_action(obs, random.Random(2))["action"], "fold")
+
+            class SelectCallRandom(random.Random):
+                def random(self):
+                    return 0.0
+
+            softmax = policy._softmax_mix({"action": "fold"}, obs,
+                                          SelectCallRandom(3), allow_call=None)
+            self.assertEqual(softmax["action"], "fold")
+
+            class FirstChoiceRandom(random.Random):
+                def random(self):
+                    return 0.0
+
+                def choice(self, choices):
+                    return choices[0]
+
+            misclick = GenomePolicy(genes, load_noise=1.0).decide(
+                dict(obs, rng=FirstChoiceRandom(4)))
+            self.assertEqual(misclick["action"], "fold")
+
+    def test_all_in_river_enumerates_each_pending_player_independently(self):
+        players = [
+            {"id": "hero", "in_hand": True, "all_in": False, "stack": 10.0,
+             "contribution": 0.0, "round_contribution": 0.0},
+            {"id": "bettor", "in_hand": True, "all_in": True, "stack": 0.0,
+             "contribution": 10.0, "round_contribution": 10.0},
+            {"id": "short-pending", "in_hand": True, "all_in": False, "stack": 4.0,
+             "contribution": 0.0, "round_contribution": 0.0},
+            {"id": "deep-pending", "in_hand": True, "all_in": False, "stack": 30.0,
+             "contribution": 0.0, "round_contribution": 0.0},
+        ]
+        obs = _observation(
+            street="river", seat_id="hero", call_amount=10.0, stack=10.0,
+            pot=10.0, current_bet=10.0, players=players, can_raise=False,
+            opponent_stats={"short-pending": {
+                "hands": 100, "faced_bet": 1, "folds_to_bet": 1,
+            }},
+        )
+        scenarios = _postflop_all_in_river_scenarios(obs, 10.0)
+        self.assertIsNotNone(scenarios)
+        self.assertEqual(len(scenarios), 4)
+        self.assertAlmostEqual(sum(row[0] for row in scenarios), 1.0)
+        short_call_probability = 1.0 - (1.0 + 4.0) / 9.0
+        expected_eligible_pot = 20.0 + 4.0 * short_call_probability + 10.0 * 0.5
+        self.assertAlmostEqual(_postflop_pot_odds(obs), 10.0 / expected_eligible_pot)
+
     def test_position_uses_active_postflop_action_order(self):
         players = _players(button=0)
         self.assertFalse(_postflop_in_position({

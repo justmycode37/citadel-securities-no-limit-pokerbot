@@ -57,6 +57,8 @@ def _summarize(raw: dict[str, float | int], hands: int) -> dict[str, float | int
     showdowns = int(raw["showdowns"])
     saw_flop = int(raw["saw_flop"])
     faced_bet = int(raw["faced_bet"])
+    open_limp_hands = int(raw.get("open_limp_hands", 0))
+    overlimp_hands = int(raw.get("overlimp_hands", 0))
     return {
         "vpip": vpip_hands / hands,
         "pfr": pfr_hands / hands,
@@ -76,6 +78,10 @@ def _summarize(raw: dict[str, float | int], hands: int) -> dict[str, float | int
         "calls": calls,
         "folds_to_bet": int(raw["folds_to_bet"]),
         "faced_bet": faced_bet,
+        "open_limp": open_limp_hands / hands,
+        "overlimp": overlimp_hands / hands,
+        "open_limp_hands": open_limp_hands,
+        "overlimp_hands": overlimp_hands,
     }
 
 
@@ -97,7 +103,9 @@ def play_table(seats: list[SeatSpec], n_hands: int, climate: Climate,
     if n_hands == 0:
         return TableResult([0.0] * len(seats), 0, [
             {"vpip": 0.0, "pfr": 0.0, "af": 0.0, "wtsd": 0.0, "wsd": 0.0,
-             "fold_to_bet": 0.0, "bb_won_showdown": 0.0, "hands": 0}
+             "fold_to_bet": 0.0, "bb_won_showdown": 0.0, "hands": 0,
+             "open_limp": 0.0, "overlimp": 0.0,
+             "open_limp_hands": 0, "overlimp_hands": 0}
             for _ in seats
         ])
     ids = [str(seat.get("id", i)) for i, seat in enumerate(seats)]
@@ -107,7 +115,8 @@ def play_table(seats: list[SeatSpec], n_hands: int, climate: Climate,
     raw: list[dict[str, float | int]] = [
         {"vpip_hands": 0, "pfr_hands": 0, "bets": 0, "raises": 0, "calls": 0,
          "folds_to_bet": 0, "faced_bet": 0, "saw_flop": 0, "showdowns": 0,
-         "showdown_wins": 0, "bb_won_showdown": 0.0}
+         "showdown_wins": 0, "bb_won_showdown": 0.0,
+         "open_limp_hands": 0, "overlimp_hands": 0}
         for _ in seats
     ]
     totals = [0.0] * len(seats)

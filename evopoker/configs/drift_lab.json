@@ -5,7 +5,7 @@
   "demes": [{"name": "neutral-drift", "founder_authors": []}],
   "climate": {"stack_bb": 100.0, "ante_bb": 0.0, "table_size": 6},
   "biology": {"load_loci": 12, "base_mutation_rate": 0.0, "hybrid_incompatibility": 0.0},
-  "ecology": {"hands_per_table": 20, "selection_enabled": false, "selection_strength": 0.0, "duplicate_hand_fraction": 0.5, "within_deme_fitness_weight": 0.35, "duplicate_fitness_weight": 0.65, "fitness_transform_scale_bb_per_100": 50.0, "duplicate_selection_prior_variance": 1000.0, "duplicate_selection_noise_fallback_sd_per_200_hands": 65.0, "duplicate_noise_floor_sd_per_200_hands": 5.0, "duplicate_panel_refresh_generations": 25, "duplicate_panel_fossil_min_age": 25, "duplicate_panel_fossil_count": 12, "adult_survival": 0.82, "senescence": 0.05, "max_age": 12, "fecundity_strength": 0.0, "baseline_table_fraction": 0.0, "baseline_zoo": [], "cross_deme_visitor_rate": 0.0},
+  "ecology": {"hands_per_table": 20, "selection_enabled": false, "selection_strength": 0.0, "duplicate_hand_fraction": 0.5, "within_deme_fitness_weight": 0.15, "duplicate_fitness_weight": 0.85, "fitness_transform_scale_bb_per_100": 50.0, "duplicate_selection_prior_variance": 1000.0, "duplicate_selection_noise_fallback_sd_per_200_hands": 65.0, "duplicate_noise_floor_sd_per_200_hands": 5.0, "duplicate_panel_refresh_generations": 25, "duplicate_panel_fossil_min_age": 25, "duplicate_panel_fossil_count": 12, "adult_survival": 0.82, "senescence": 0.05, "max_age": 12, "fecundity_strength": 0.0, "baseline_table_fraction": 0.0, "baseline_zoo": [], "cross_deme_visitor_rate": 0.0},
   "migration": {"model": "island", "rate": 0.0},
   "speciation": {"genetic_threshold": 1.0, "min_mating_success": 0.0},
   "runtime": {"workers": 0},

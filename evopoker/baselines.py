@@ -7,11 +7,12 @@ import random
 from pathlib import Path
 from typing import Any
 
-from .equity import postflop_equity, preflop_strength
+from .equity import postflop_equity, preflop_class, preflop_strength
 from .policy import GenomePolicy, STRATEGY_GENES
 
 BASELINE_NAMES = (
     "random-legal", "calling-station", "nit", "maniac", "tag", "lag", "pot-odds",
+    "limp-punisher",
 )
 _REFERENCE_PATH = Path(__file__).with_name("reference_genes.json")
 
@@ -55,7 +56,8 @@ class BaselinePolicy:
             raise ValueError(f"unknown baseline {name!r}; choose one of {', '.join(BASELINE_NAMES)}")
         self.name = name
         self.opponent_stats: dict[str, dict[str, float]] = {}
-        self._tag = GenomePolicy(dict(REFERENCE_GENES)) if name == "tag" else None
+        self._tag = (GenomePolicy(dict(REFERENCE_GENES))
+                     if name in {"tag", "limp-punisher"} else None)
 
     def set_opponent_stats(self, stats: dict[str, dict[str, float]]) -> None:
         self.opponent_stats = {str(key): dict(value) for key, value in stats.items()}
@@ -76,6 +78,18 @@ class BaselinePolicy:
             # The TAG baseline uses the same fully specified mapping as the
             # reference evolved phenotype, so the zoo and sanity benchmark agree.
             return self._tag.decide(obs)
+        if self.name == "limp-punisher":
+            if obs["street"] == "preflop":
+                history = [action for action in obs["action_history"]
+                           if action["street"] == "preflop"]
+                raises = sum(action["action"] in {"bet", "raise", "all_in", "jam"}
+                             for action in history)
+                limpers = sum(action["action"] == "call" for action in history)
+                if raises == 0 and limpers:
+                    return self._limp_punisher_isolation(obs, tuple(obs["hole"]), limpers)
+            # The rest of this bot follows the complete TAG policy, including
+            # its postflop lines and decisions facing a raise.
+            return self._tag.decide(obs)
         hole = tuple(obs["hole"])
         strength = preflop_strength(hole)
         if obs["street"] == "preflop":
@@ -89,6 +103,13 @@ class BaselinePolicy:
         call = float(obs["call_amount"])
         pos = obs["position"]
         late = pos in {"BTN", "CO", "HJ"}
+        history = [action for action in obs["action_history"]
+                   if action["street"] == "preflop"]
+        raises = sum(action["action"] in {"bet", "raise", "all_in", "jam"}
+                     for action in history)
+        limpers = sum(action["action"] == "call" for action in history)
+        if raises == 0 and limpers:
+            return self._limped_pot_action(obs, strength, limpers)
         if name == "calling-station":
             if call <= 1e-12:
                 if strength > 0.90 and obs["can_raise"] and rng.random() < 0.15:
@@ -125,6 +146,71 @@ class BaselinePolicy:
                 return {"action": "raise", "raise_to": max(float(obs["min_raise_to"]), 2.6 * float(obs["current_bet"]))} if obs["can_raise"] and strength > 0.94 else {"action": "call"}
             return {"action": "fold" if call > 0 else "check"}
         return {"action": "fold" if call > 0 else "check"}
+
+    def _limped_pot_action(self, obs: dict[str, Any], strength: float,
+                           limpers: int) -> dict[str, Any]:
+        """Use an explicit isolation and overlimp plan after callers enter."""
+        name = self.name
+        position = obs["position"]
+        late = position in {"BTN", "CO", "HJ"}
+        call = max(0.0, float(obs["call_amount"]))
+        can_raise = bool(obs["can_raise"])
+
+        # The standard rule bots keep their own broad strategic tendencies,
+        # but now enter a limped pot through ranges distinct from open-raises.
+        isolate = {
+            "calling-station": 0.03,
+            "nit": 0.10 if late else 0.05,
+            "maniac": 0.78,
+            "lag": 0.42 if late else 0.23,
+            "pot-odds": 0.22 if late else 0.12,
+        }.get(name, 0.20)
+        overlimp = {
+            "calling-station": 0.92,
+            "nit": 0.16 if late else 0.08,
+            "maniac": 0.94,
+            "lag": 0.62 if late else 0.42,
+            "pot-odds": 0.34 if late else 0.22,
+        }.get(name, 0.35)
+
+        if strength >= 1.0 - isolate:
+            if can_raise:
+                target = 4.0 + max(1, limpers)
+                target = min(float(obs["max_raise_to"]),
+                             max(float(obs["min_raise_to"]), target))
+                return {"action": "raise", "raise_to": target}
+            return {"action": "call"} if call > 1e-12 else {"action": "check"}
+        if call <= 1e-12:
+            return {"action": "check"}
+        if strength >= 1.0 - overlimp:
+            return {"action": "call"}
+        return {"action": "fold"}
+
+    def _limp_punisher_isolation(self, obs: dict[str, Any],
+                                 hole: tuple[int, int], limpers: int) -> dict[str, Any]:
+        position = obs["position"]
+        if position in {"BTN", "CO", "HJ"}:
+            isolate_frequency = 0.25
+        elif position == "BB":
+            isolate_frequency = 0.18
+        elif position == "SB":
+            isolate_frequency = 0.14
+        else:
+            isolate_frequency = 0.12
+        strength = preflop_strength(hole)
+        call = max(0.0, float(obs["call_amount"]))
+        if strength >= 1.0 - isolate_frequency:
+            if obs["can_raise"]:
+                target = 4.0 + limpers
+                target = min(float(obs["max_raise_to"]),
+                             max(float(obs["min_raise_to"]), target))
+                return {"action": "raise", "raise_to": target}
+            return {"action": "call"} if call > 1e-12 else {"action": "check"}
+        if call <= 1e-12:
+            return {"action": "check"}
+        if call <= 1.5 and _is_speculative_overlimp(hole):
+            return {"action": "call"}
+        return {"action": "fold"}
 
     def _postflop(self, obs: dict[str, Any], rng: random.Random, equity: float) -> dict[str, Any]:
         name = self.name
@@ -188,4 +274,18 @@ def baseline_names() -> tuple[str, ...]:
 
 def baseline_zoo() -> dict[str, BaselinePolicy]:
     return {name: BaselinePolicy(name) for name in BASELINE_NAMES}
+
+
+def _is_speculative_overlimp(hole: tuple[int, int]) -> bool:
+    """Recognize suited aces, small pairs, and connected suited hands."""
+    label = preflop_class(hole)
+    if len(label) == 2:
+        return label[0] == label[1] and label[0] in "2345678"
+    if not label.endswith("s"):
+        return False
+    high, low = label[0], label[1]
+    if high == "A":
+        return True
+    ranks = "23456789TJQKA"
+    return ranks.index(high) >= ranks.index("7") and ranks.index(high) - ranks.index(low) <= 2
 

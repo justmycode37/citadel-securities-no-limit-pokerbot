@@ -14,11 +14,21 @@ from .arena import _build_policy
 from .baselines import BASELINE_NAMES
 from .cards import cards_text
 from .engine import play_hand
-from .benchmark import (CHAMPION_DEFAULT_DEAL_SETS,
+from .benchmark import (BENCHMARK_TABLE_SIZE,
+                        CHAMPION_DEFAULT_DEAL_SETS,
                         CHAMPION_FINAL_DEFAULT_DEAL_SETS,
                         CHAMPION_FINAL_SESSION_HANDS,
+                        CHAMPION_PLAYOFF_FINALISTS,
+                        CHAMPION_PLAYOFF_POOL_SIZE,
+                        CHAMPION_PLAYOFF_STAGE1_DEAL_SETS,
+                        CHAMPION_PLAYOFF_STAGE1_SESSION_HANDS,
+                        CHAMPION_PLAYOFF_STAGE2_DEAL_SETS,
+                        CHAMPION_PLAYOFF_STAGE2_SESSION_HANDS,
+                        CHAMPION_PLAYOFF_STAGE3_DEAL_SETS,
+                        CHAMPION_PLAYOFF_STAGE3_SESSION_HANDS,
                         CHAMPION_VALIDATION_SESSION_HANDS,
-                        DEFAULT_DEAL_SETS, run_benchmark)
+                        DEFAULT_DEAL_SETS, run_benchmark,
+                        run_mixed_table_benchmark)
 from .policy import STRATEGY_GENES
 
 MIN_SHORTLIST_HANDS = 600
@@ -737,19 +747,296 @@ def bench_main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _playoff_candidate(entry: dict[str, Any], run_label: str,
+                       run_path: Path) -> dict[str, Any]:
+    record = entry["record"]
+    fossil_name = str(record.get("name") or entry["id"])
+    identifier = f"{run_label}/{entry['id']}"
+    return {
+        "kind": "genome", "id": identifier,
+        "name": f"{fossil_name} [{run_label}]",
+        "phenotype": entry["phenotype"], "load_noise": entry["load_noise"],
+        "source_run": str(run_path), "source_run_label": run_label,
+        "source_fossil_id": entry["id"],
+        "generation": entry["generation"],
+        "generation_bin_start": entry["generation_bin_start"],
+        "era": entry["era"], "pool_reason": entry["pool_reason"],
+        "phenotype_hash": entry["phenotype_hash"],
+        "fitness_score": entry["fitness_score"],
+        "fitness_score_source": entry["fitness_score_source"],
+        "hands": entry["hands"],
+        "multi_season_energy": float(record.get("multi_season_energy", 0.0)),
+    }
+
+
+def _playoff_metric_table(rows: list[dict[str, Any]],
+                          stage: str) -> list[str]:
+    table = ["| Rank | Candidate | Run | Generation | bb/100 | 95% CI |",
+             "|---:|---|---|---:|---:|---:|"]
+    for rank, row in enumerate(rows, 1):
+        metric = row[stage]
+        ci = "unavailable" if metric.get("ci95") is None else f"±{metric['ci95']:.2f}"
+        table.append(f"| {rank} | {row['name']} (`{row['id']}`) | {row['source_run_label']} "
+                     f"| {row['generation']} | {metric['bb_per_100']:.2f} | {ci} |")
+    return table
+
+
+def _run_champion_playoff(args: argparse.Namespace) -> int:
+    run_paths = [Path(value).expanduser().resolve() for value in args.runs]
+    if not all(path.is_dir() for path in run_paths):
+        raise ValueError("each --runs path must identify an existing run directory")
+    held_out_verified = _require_different_runs(
+        run_paths[0], run_paths[1], other_label="RUN_B", candidate_label="RUN_A",
+        allow_unverified=args.allow_unverified_heldout)
+    labels = ("A", "B")
+    pools = []
+    candidates: list[dict[str, Any]] = []
+    for label, run_path in zip(labels, run_paths):
+        pool = _champion_candidate_pool(
+            _fossil_records(run_path), run_path,
+            limit=args.pool_size, generation_bin_size=args.generation_bin_size)
+        if not pool:
+            raise ValueError(f"no eligible stratified fossils found in run {run_path}")
+        pools.append(pool)
+        candidates.extend(_playoff_candidate(entry, label, run_path) for entry in pool)
+
+    if args.stage2_finalists < 1:
+        raise ValueError("--stage2-finalists must be positive")
+    if min(args.stage1_deal_sets, args.stage2_deal_sets, args.stage3_deal_sets) < 1:
+        raise ValueError("playoff stage deal-set budgets must be positive")
+    if min(args.stage1_session_hands, args.stage2_session_hands,
+           args.stage3_session_hands) < 1:
+        raise ValueError("playoff session hand counts must be positive")
+
+    baseline_opponents = [
+        {"kind": "baseline", "id": f"common-baseline:{name}", "name": name,
+         "benchmark_group": f"common / baseline zoo / {name}"}
+        for name in BASELINE_NAMES
+    ]
+    founders = _load_founders(args.founders_dir)
+    for founder_index, founder in enumerate(founders, 1):
+        founder["benchmark_group"] = (
+            f"common / LLM founder / {founder['name']} [{founder_index}]")
+    common_opponents = baseline_opponents + founders
+    if not common_opponents:
+        raise ValueError("no common baseline or founder opponents found")
+
+    stage1_rows = []
+    for candidate in candidates:
+        result = run_benchmark(
+            candidate, common_opponents, args.stage1_deal_sets,
+            "playoff-stage1-v1", args.workers,
+            session_hands=args.stage1_session_hands)
+        stage1_rows.append({**candidate, "benchmark": result})
+    stage1_rows.sort(key=lambda row: (-float(row["benchmark"]["bb_per_100"]), row["id"]))
+    for rank, row in enumerate(stage1_rows, 1):
+        row["stage1_rank"] = rank
+
+    finalist_count = min(args.stage2_finalists, len(stage1_rows))
+    stage2_rows = []
+    for row in stage1_rows[:finalist_count]:
+        candidate = {key: row[key] for key in (
+            "kind", "id", "name", "phenotype", "load_noise")}
+        result = run_benchmark(
+            candidate, common_opponents, args.stage2_deal_sets,
+            "playoff-stage2-v1", args.workers,
+            session_hands=args.stage2_session_hands)
+        stage2_rows.append({key: value for key, value in row.items()
+                            if key != "benchmark"} | {"benchmark": result})
+    stage2_rows.sort(key=lambda row: (-float(row["benchmark"]["bb_per_100"]), row["id"]))
+    for rank, row in enumerate(stage2_rows, 1):
+        row["stage2_rank"] = rank
+    winner = stage2_rows[0]
+    winner_candidate = {key: winner[key] for key in (
+        "kind", "id", "name", "phenotype", "load_noise")}
+
+    opposite_run = (run_paths[1] if winner["source_run_label"] == "A" else run_paths[0])
+    provenance = "held-out / opposite-run" if held_out_verified else "unverified held-out / opposite-run"
+    opposite_fossils = _load_fossils(opposite_run, provenance=provenance,
+                                     limit=MAX_HELD_OUT_FOSSILS)
+    if not opposite_fossils:
+        raise ValueError(f"no usable opposite-run fossils found in {opposite_run}")
+    aggressive_opponents = [
+        {"kind": "baseline", "id": f"aggressive:{name}", "name": name}
+        for name in ("tag", "lag", "maniac", "limp-punisher")
+    ]
+    if any(name not in BASELINE_NAMES for name in ("tag", "lag", "maniac", "limp-punisher")):
+        raise ValueError("aggressive mixed table baseline is not registered")
+
+    stage3_common = run_benchmark(
+        winner_candidate, common_opponents, args.stage3_deal_sets,
+        "playoff-stage3-v1", args.workers,
+        session_hands=args.stage3_session_hands)
+    stage3_heldout = run_benchmark(
+        winner_candidate, opposite_fossils, args.stage3_deal_sets,
+        "playoff-stage3-v1", args.workers,
+        session_hands=args.stage3_session_hands)
+    stage3_aggressive = run_mixed_table_benchmark(
+        winner_candidate, aggressive_opponents, args.stage3_deal_sets,
+        "playoff-stage3-v1", args.workers,
+        session_hands=args.stage3_session_hands)
+
+    common_group_count = len(stage3_common.get("by_opponent_group", {}))
+    heldout_group_count = len(stage3_heldout.get("by_opponent_group", {}))
+    baseline_group_count = sum(group.startswith("common / baseline zoo /")
+                               for group in stage3_common.get("by_opponent_group", {}))
+    founder_group_count = sum(group.startswith("common / LLM founder /")
+                              for group in stage3_common.get("by_opponent_group", {}))
+    table_hands = {
+        "stage1_common_panel": len(candidates) * args.stage1_deal_sets
+                              * BENCHMARK_TABLE_SIZE * common_group_count,
+        "stage2_common_panel": len(stage2_rows) * args.stage2_deal_sets
+                              * BENCHMARK_TABLE_SIZE * common_group_count,
+        "stage3_common_panel": args.stage3_deal_sets * BENCHMARK_TABLE_SIZE * common_group_count,
+        "stage3_opposite_run_fossils": args.stage3_deal_sets * BENCHMARK_TABLE_SIZE * heldout_group_count,
+        "stage3_aggressive_mixed_table": args.stage3_deal_sets
+                                         * (len(aggressive_opponents) + 1),
+    }
+    table_hands["total"] = sum(table_hands.values())
+    estimated_minutes = table_hands["total"] / 250.0 / 60.0
+
+    if not args.out:
+        raise ValueError("--out is required with --runs so the report does not overwrite either run")
+    output_dir = Path(args.out).expanduser().resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    pool_metadata = [{key: candidate[key] for key in (
+        "id", "name", "source_run_label", "source_run", "source_fossil_id",
+        "generation", "generation_bin_start", "era", "phenotype_hash",
+        "fitness_score", "fitness_score_source", "hands", "load_noise", "pool_reason")}
+        for candidate in candidates]
+    payload = {
+        "mode": "two_run_staged_playoff",
+        "runs": [{"label": label, "path": str(path), "pool_size": len(pool)}
+                 for label, path, pool in zip(labels, run_paths, pools)],
+        "held_out_provenance": "verified" if held_out_verified else "unverified",
+        "common_opponent_count": common_group_count,
+        "common_baseline_count": baseline_group_count,
+        "common_founder_count": founder_group_count,
+        "opposite_run_fossil_count": heldout_group_count,
+        "opposite_run_fossil_limit": MAX_HELD_OUT_FOSSILS,
+        "pool_size_per_run": args.pool_size,
+        "candidate_count": len(candidates),
+        "stage2_finalist_count": len(stage2_rows),
+        "stage_budgets": {
+            "stage1_deal_sets": args.stage1_deal_sets,
+            "stage2_deal_sets": args.stage2_deal_sets,
+            "stage3_deal_sets": args.stage3_deal_sets,
+            "stage1_session_hands": args.stage1_session_hands,
+            "stage2_session_hands": args.stage2_session_hands,
+            "stage3_session_hands": args.stage3_session_hands,
+        },
+        "seed_domains": {
+            "stage1": "playoff-stage1-v1",
+            "stage2": "playoff-stage2-v1",
+            "stage3": "playoff-stage3-v1",
+        },
+        "selection_method": "highest paired bb/100 among stage-two finalists against the common baseline/founder panel",
+        "selected_id": winner["id"],
+        "selected_name": winner["name"],
+        "selected_run_label": winner["source_run_label"],
+        "selected_run": winner["source_run"],
+        "selected_source_fossil_id": winner["source_fossil_id"],
+        "stage1_pool": pool_metadata,
+        "stage1_table": stage1_rows,
+        "stage2_table": stage2_rows,
+        "stage3": {
+            "candidate_id": winner["id"],
+            "common_baseline_founder": stage3_common,
+            "opposite_run_fossils": stage3_heldout,
+            "aggressive_mixed_table": stage3_aggressive,
+        },
+        "estimated_table_hands": table_hands,
+        "estimated_minutes_at_250_hands_per_second": estimated_minutes,
+    }
+    json_path = output_dir / "champion.json"
+    markdown_path = output_dir / "champion.md"
+    json_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                         encoding="utf-8")
+
+    stage1_table = _playoff_metric_table(stage1_rows, "benchmark")
+    stage2_table = _playoff_metric_table(stage2_rows, "benchmark")
+    head_to_head = ["| Stage-two finalist | Common opponent | bb/100 | 95% CI | Win rate |",
+                    "|---|---|---:|---:|---:|"]
+    for row in stage2_rows:
+        for group, metric in row["benchmark"].get("by_opponent_group", {}).items():
+            ci = "unavailable" if metric.get("ci95") is None else f"±{metric['ci95']:.2f}"
+            head_to_head.append(
+                f"| {row['name']} (`{row['id']}`) | {group} | {metric['bb_per_100']:.2f} "
+                f"| {ci} | {metric['win_rate']:.1%} |")
+    final_common = ["| Common baseline/founder | bb/100 | 95% CI | Win rate |",
+                    "|---|---:|---:|---:|"]
+    for group, metric in stage3_common.get("by_opponent_group", {}).items():
+        ci = "unavailable" if metric.get("ci95") is None else f"±{metric['ci95']:.2f}"
+        final_common.append(f"| {group} | {metric['bb_per_100']:.2f} | {ci} "
+                            f"| {metric['win_rate']:.1%} |")
+    heldout_table = ["| Opposite-run fossil | bb/100 | 95% CI | Win rate |",
+                     "|---|---:|---:|---:|"]
+    for group, metric in stage3_heldout.get("by_opponent_group", {}).items():
+        ci = "unavailable" if metric.get("ci95") is None else f"±{metric['ci95']:.2f}"
+        heldout_table.append(f"| {group} | {metric['bb_per_100']:.2f} | {ci} "
+                             f"| {metric['win_rate']:.1%} |")
+    common_ci = ("unavailable" if stage3_common.get("ci95") is None
+                 else f"±{stage3_common['ci95']:.2f}")
+    heldout_ci = ("unavailable" if stage3_heldout.get("ci95") is None
+                  else f"±{stage3_heldout['ci95']:.2f}")
+    mixed_ci = ("unavailable" if stage3_aggressive.get("ci95") is None
+                else f"±{stage3_aggressive['ci95']:.2f}")
+    markdown = (
+        "# Two-run poker champion playoff\n\n"
+        f"Winner: **{winner['name']}** (`{winner['id']}`) from run **{winner['source_run_label']}**. "
+        f"The winner was selected from stage two at {winner['benchmark']['bb_per_100']:.2f} bb/100.\n\n"
+        f"Held-out provenance: **{'verified' if held_out_verified else 'UNVERIFIED'}**.\n\n"
+        f"Stage 1 screened {len(candidates)} candidates on {args.stage1_deal_sets} shared deal sets. "
+        f"Stage 2 advanced {len(stage2_rows)} candidates to {args.stage2_deal_sets} new shared deal sets. "
+        f"Stage 3 independently estimated the winner on {args.stage3_deal_sets} fresh sets in `playoff-stage3-v1`.\n\n"
+        f"Estimated cost at 250 table hands/second: {table_hands['total']:,} hands, "
+        f"about {estimated_minutes:.1f} minutes for this pool and panel.\n\n"
+        "## Candidate pools\n\n"
+        + "\n".join(stage1_table) + "\n\n"
+        "## Stage 2 finalists\n\n"
+        + "\n".join(stage2_table) + "\n\n"
+        "## Stage 2 common-panel matchups\n\n"
+        + "\n".join(head_to_head) + "\n\n"
+        "## Winner: stage 3 common baseline and founder matchups\n\n"
+        f"Aggregate: {stage3_common['bb_per_100']:.2f} bb/100, 95% CI {common_ci}, "
+        f"win rate {stage3_common['win_rate']:.1%}, {stage3_common['sessions']} sessions.\n\n"
+        + "\n".join(final_common) + "\n\n"
+        "## Winner: opposite-run held-out fossils\n\n"
+        f"Aggregate: {stage3_heldout['bb_per_100']:.2f} bb/100, 95% CI {heldout_ci}, "
+        f"win rate {stage3_heldout['win_rate']:.1%}, {stage3_heldout['sessions']} sessions.\n\n"
+        + "\n".join(heldout_table) + "\n\n"
+        "## Winner: aggressive mixed table\n\n"
+        f"Opponents: TAG, LAG, maniac, and limp-punisher. Result: "
+        f"{stage3_aggressive['bb_per_100']:.2f} bb/100, 95% CI {mixed_ci}, "
+        f"win rate {stage3_aggressive['win_rate']:.1%}.\n\n"
+        "## Estimated table-hand budget\n\n"
+        "| Stage | Table hands |\n|---|---:|\n"
+        + "\n".join(f"| {name.replace('_', ' ')} | {count:,} |"
+                    for name, count in table_hands.items()) + "\n"
+    )
+    markdown_path.write_text(markdown, encoding="utf-8")
+    print(f"Selected {winner['name']} ({winner['id']}) from run {winner['source_run_label']}")
+    print(f"Wrote {json_path} and {markdown_path}")
+    return 0
+
+
 def champion_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="evopoker champion",
-                                     description="Select a run champion with held-out validation and a fresh final estimate")
-    parser.add_argument("--run", required=True, help="run directory containing fossils.jsonl")
-    parser.add_argument("--shortlist", type=int, default=DEFAULT_CHAMPION_SHORTLIST,
+                                     description="Benchmark one run or run a staged two-run champion playoff")
+    parser.add_argument("--runs", nargs=2, metavar=("RUN_A", "RUN_B"),
+                        help="screen both fossil pools and select the winner in a staged playoff")
+    parser.add_argument("--run", default=None,
+                        help="single-run mode: candidate directory containing fossils.jsonl")
+    parser.add_argument("--shortlist", type=int, default=None,
                         help=f"number of validation leaders to re-estimate (default: {DEFAULT_CHAMPION_SHORTLIST})")
-    parser.add_argument("--pool-size", type=int, default=DEFAULT_CHAMPION_POOL_SIZE,
+    parser.add_argument("--pool-size", type=int, default=CHAMPION_PLAYOFF_POOL_SIZE,
                         help=f"maximum era-stratified validation pool (default: {DEFAULT_CHAMPION_POOL_SIZE}, max 40)")
     parser.add_argument("--generation-bin-size", type=int, default=CHAMPION_GENERATION_BIN_SIZE,
                         help=f"generations per fitness stratum (default: {CHAMPION_GENERATION_BIN_SIZE})")
-    parser.add_argument("--other-run", required=True, help="different run used for held-out fossil opponents")
+    parser.add_argument("--other-run", default=None,
+                        help="single-run mode: different run used for held-out fossil opponents")
     parser.add_argument("--out", default=None,
-                        help="output directory for champion.json and champion.md (default: --run)")
+                        help="output directory for champion.json and champion.md; required with --runs")
     parser.add_argument("--allow-unverified-heldout", action="store_true",
                         help="allow unknown held-out provenance and label the report unverified")
     parser.add_argument("--validation-deal-sets", "--shortlist-deal-sets",
@@ -759,16 +1046,77 @@ def champion_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--final-deal-sets", type=int, default=None,
                         help=f"shared deals for each finalist's fresh estimate (default: {CHAMPION_FINAL_DEFAULT_DEAL_SETS})")
     parser.add_argument("--validation-session-hands", type=int,
-                        default=CHAMPION_VALIDATION_SESSION_HANDS,
+                        default=None,
                         help="deal sets per independent validation session (default: 10)")
     parser.add_argument("--final-session-hands", type=int,
-                        default=CHAMPION_FINAL_SESSION_HANDS,
+                        default=None,
                         help="deal sets per independent final session (default: 15)")
     parser.add_argument("--deal-sets", type=int, default=None,
                         help="use the same deal budget for validation and final estimates")
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--founders-dir", default=str(Path(__file__).with_name("founders")))
+    parser.add_argument("--stage2-finalists", type=int, default=None,
+                        help=f"two-run playoff candidates advancing to stage 2 (default: {CHAMPION_PLAYOFF_FINALISTS})")
+    parser.add_argument("--stage1-deal-sets", type=int, default=None,
+                        help=f"paired stage 1 deal sets per candidate (default: {CHAMPION_PLAYOFF_STAGE1_DEAL_SETS})")
+    parser.add_argument("--stage2-deal-sets", type=int, default=None,
+                        help=f"fresh paired stage 2 deal sets per candidate (default: {CHAMPION_PLAYOFF_STAGE2_DEAL_SETS})")
+    parser.add_argument("--stage3-deal-sets", type=int, default=None,
+                        help=f"winner-only stage 3 deal sets (default: {CHAMPION_PLAYOFF_STAGE3_DEAL_SETS})")
+    parser.add_argument("--stage1-session-hands", type=int, default=None)
+    parser.add_argument("--stage2-session-hands", type=int, default=None)
+    parser.add_argument("--stage3-session-hands", type=int, default=None)
     args = parser.parse_args(argv)
+    if args.runs is not None:
+        if args.run is not None or args.other_run is not None:
+            parser.error("--runs cannot be combined with --run or --other-run")
+        if args.out is None:
+            parser.error("--out is required with --runs so reports do not overwrite either run")
+        if args.deal_sets is not None or args.validation_deal_sets is not None or args.final_deal_sets is not None:
+            parser.error("legacy single-run deal budgets cannot be combined with --runs")
+        if (args.shortlist is not None or args.validation_session_hands is not None
+                or args.final_session_hands is not None):
+            parser.error("single-run shortlist and session options cannot be combined with --runs")
+        try:
+            args.stage2_finalists = (CHAMPION_PLAYOFF_FINALISTS if args.stage2_finalists is None
+                                     else args.stage2_finalists)
+            args.stage1_deal_sets = (CHAMPION_PLAYOFF_STAGE1_DEAL_SETS
+                                     if args.stage1_deal_sets is None else args.stage1_deal_sets)
+            args.stage2_deal_sets = (CHAMPION_PLAYOFF_STAGE2_DEAL_SETS
+                                     if args.stage2_deal_sets is None else args.stage2_deal_sets)
+            args.stage3_deal_sets = (CHAMPION_PLAYOFF_STAGE3_DEAL_SETS
+                                     if args.stage3_deal_sets is None else args.stage3_deal_sets)
+            args.stage1_session_hands = (CHAMPION_PLAYOFF_STAGE1_SESSION_HANDS
+                                         if args.stage1_session_hands is None
+                                         else args.stage1_session_hands)
+            args.stage2_session_hands = (CHAMPION_PLAYOFF_STAGE2_SESSION_HANDS
+                                         if args.stage2_session_hands is None
+                                         else args.stage2_session_hands)
+            args.stage3_session_hands = (CHAMPION_PLAYOFF_STAGE3_SESSION_HANDS
+                                         if args.stage3_session_hands is None
+                                         else args.stage3_session_hands)
+            if args.pool_size < 1 or args.pool_size > 40:
+                raise ValueError("--pool-size must be between 1 and 40")
+            if args.generation_bin_size < 1:
+                raise ValueError("--generation-bin-size must be positive")
+            return _run_champion_playoff(args)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            parser.error(str(exc))
+    playoff_options = (args.stage2_finalists, args.stage1_deal_sets,
+                       args.stage2_deal_sets, args.stage3_deal_sets,
+                       args.stage1_session_hands, args.stage2_session_hands,
+                       args.stage3_session_hands)
+    if any(value is not None for value in playoff_options):
+        parser.error("playoff stage options require --runs RUN_A RUN_B")
+    if args.run is None or args.other_run is None:
+        parser.error("single-run mode requires both --run and --other-run; use --runs RUN_A RUN_B for a playoff")
+    args.shortlist = (DEFAULT_CHAMPION_SHORTLIST if args.shortlist is None
+                     else args.shortlist)
+    args.validation_session_hands = (
+        CHAMPION_VALIDATION_SESSION_HANDS if args.validation_session_hands is None
+        else args.validation_session_hands)
+    args.final_session_hands = (CHAMPION_FINAL_SESSION_HANDS if args.final_session_hands is None
+                                else args.final_session_hands)
     try:
         if args.shortlist < 1:
             raise ValueError("--shortlist must be positive")

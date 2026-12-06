@@ -6,7 +6,9 @@ import math
 import random
 from typing import Any
 
-from .genetics import Individual, genetic_distance, make_offspring, phenotype
+from .genetics import (
+    Individual, genetic_distance, load_fitness_multiplier, make_offspring, phenotype,
+)
 
 
 def shrunk_bb_per_100(
@@ -111,22 +113,27 @@ def _weighted_choice(items: list[Individual], weights: list[float], rng: random.
 def _parent_weights(
     adults: list[Individual], choosiness_strength: float, fecundity_strength: float,
     selection_enabled: bool = True,
+    load_homozygous_cost: float = 0.04,
+    load_heterozygous_dominance: float = 0.1,
 ) -> list[float]:
     out = []
     for individual in adults:
         p = phenotype(individual.genome)
         fitness = max(1e-6, individual.fitness) if selection_enabled else 1.0
         repro = math.exp(max(-4.0, min(4.0, (p["lh_fecundity"] - 0.5) * fecundity_strength))) if selection_enabled else 1.0
-        out.append(fitness ** max(0.0, choosiness_strength) * repro)
+        load_fitness = load_fitness_multiplier(
+            individual.genome, load_homozygous_cost, load_heterozygous_dominance,
+        ) if selection_enabled else 1.0
+        out.append(fitness ** max(0.0, choosiness_strength) * repro * load_fitness)
     return out
 
 
 def choose_mate(
     parent: Individual, candidates: list[Individual], rng: random.Random,
     hybrid_strength: float = 10.0, selection_enabled: bool = True,
-) -> Individual:
-    if len(candidates) == 1:
-        return candidates[0]
+    load_homozygous_cost: float = 0.04,
+    load_heterozygous_dominance: float = 0.1,
+) -> Individual | None:
     p = phenotype(parent.genome)
     choosiness = p["lh_choosiness"] if selection_enabled else 0.0
     assortative = p["lh_assortative"] if selection_enabled else 0.5
@@ -137,9 +144,14 @@ def choose_mate(
         similarity = max(0.0, 1.0 - dist)
         preference = math.exp((2.0 * assortative - 1.0) * 3.0 * (similarity - 0.5))
         sexual_selection = math.exp(max(-3.0, min(3.0, choosiness * math.log(max(1e-6, mate.fitness)))))
+        load_fitness = load_fitness_multiplier(
+            mate.genome, load_homozygous_cost, load_heterozygous_dominance,
+        ) if selection_enabled else 1.0
         # Compatibility is checked once at mating acceptance. Applying it here
         # too would square the hybrid penalty and distort modeled isolation.
-        weights.append(preference * sexual_selection)
+        weights.append(preference * sexual_selection * load_fitness)
+    if not any(weight > 0.0 for weight in weights):
+        return None
     return _weighted_choice(candidates, weights, rng)
 
 
@@ -166,6 +178,8 @@ def reproduce_generation(
     fecundity_strength = float(ecology.get("fecundity_strength", 1.3))
     mutation_rate = float(biology.get("base_mutation_rate", 0.0008))
     hybrid_strength = float(biology.get("hybrid_incompatibility", 10.0))
+    load_homozygous_cost = float(biology.get("load_homozygous_selection_cost", 0.04))
+    load_heterozygous_dominance = float(biology.get("load_heterozygous_dominance", 0.1))
     survivors_by_deme: list[list[Individual]] = []
     for deme in demes:
         survivors: list[Individual] = []
@@ -182,9 +196,16 @@ def reproduce_generation(
             selection = math.sqrt(max(0.0, individual.fitness)) if selection_enabled else 1.0
             age_factor = math.exp(-senescence * max(0, individual.age - 1))
             longevity = max(0.35, 1.0 - 0.25 * p["lh_fecundity"]) if selection_enabled else 1.0
-            probability = min(0.995, max(0.02, survival_base * age_factor * longevity * selection))
+            load_fitness = load_fitness_multiplier(
+                individual.genome, load_homozygous_cost, load_heterozygous_dominance,
+            ) if selection_enabled else 1.0
+            probability = min(
+                0.995,
+                max(0.02, survival_base * age_factor * longevity * selection),
+            )
             if individual.age >= max_age:
                 probability *= 0.12
+            probability *= load_fitness
             if rng.random() < probability:
                 individual.age += 1
                 survivors.append(individual)
@@ -199,8 +220,11 @@ def reproduce_generation(
         if adults and len(survivors) < capacity:
             weights = _parent_weights(
                 adults, float(ecology.get("parent_selection_strength", 1.0)), fecundity_strength,
-                selection_enabled,
+                selection_enabled, load_homozygous_cost, load_heterozygous_dominance,
             )
+            if not any(weight > 0.0 for weight in weights):
+                out.append(survivors[:capacity])
+                continue
             for _ in range(capacity - len(survivors)):
                 parent_a = _weighted_choice(adults, weights, rng)
                 selfing_probability = phenotype(parent_a.genome)["lh_selfing"] * 0.5
@@ -216,7 +240,12 @@ def reproduce_generation(
                     successful_mating = False
                     parent_b = parent_a
                     for _attempt in range(max(1, int(ecology.get("mating_attempts", 3)))):
-                        candidate = choose_mate(parent_a, mates, rng, hybrid_strength, selection_enabled)
+                        candidate = choose_mate(
+                            parent_a, mates, rng, hybrid_strength, selection_enabled,
+                            load_homozygous_cost, load_heterozygous_dominance,
+                        )
+                        if candidate is None:
+                            continue
                         compatibility = math.exp(-hybrid_strength * genetic_distance(parent_a.genome, candidate.genome) ** 2) if selection_enabled else 1.0
                         if rng.random() <= compatibility:
                             parent_b = candidate
