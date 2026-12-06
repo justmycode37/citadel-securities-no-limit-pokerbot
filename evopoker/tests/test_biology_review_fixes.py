@@ -10,7 +10,8 @@ from unittest.mock import patch
 from evopoker.biology.genetics import Individual, mutation_multiplier, random_genome
 from evopoker.biology.population import migrate, reproduce_generation, shrunk_bb_per_100
 from evopoker.playground import (
-    _atomic_checkpoint, _reproduction_metrics, _selection_parent_snapshot, _write_json_atomic,
+    _atomic_checkpoint, _individual_combined_score, _reproduction_metrics,
+    _selection_parent_snapshot, _write_json_atomic,
     evolve, play_season, resume_run,
 )
 from evopoker.tests.test_bio_arena import FakeTableResult, fake_play_table
@@ -93,6 +94,18 @@ def _lifetime_gametes_by_fecundity(seed: int, fecundity_strength: float, group_s
 
 
 class BiologyReviewFixTests(unittest.TestCase):
+    def test_combined_score_is_neutral_when_only_available_component_has_zero_weight(self):
+        individual = Individual(
+            "zero-weight", random_genome(random.Random(2400), load_loci=0),
+            energy_history=[125.0], hands_history=[100],
+        )
+        score = _individual_combined_score(individual, {
+            "within_deme_fitness_weight": 0.0,
+            "duplicate_fitness_weight": 0.85,
+        })
+        self.assertEqual(score, 0.0)
+        self.assertEqual(_individual_combined_score(individual, {"selection_enabled": False}), 0.0)
+
     def test_default_poker_prior_keeps_empirical_bayes_signal_material(self):
         config = json.loads(Path("evopoker/configs/default.json").read_text(encoding="utf-8"))
         ecology = config["ecology"]
@@ -259,6 +272,13 @@ class BiologyReviewFixTests(unittest.TestCase):
         self.assertEqual(sum(row["offspring_count_distribution"].values()), row["selection_differentials"]["parent_count"])
         self.assertGreaterEqual(row["selfed_offspring_fraction"], 0.0)
         self.assertLessEqual(row["selfed_offspring_fraction"], 1.0)
+        self.assertEqual(row["population_snapshot_phase"], "pre_reproduction")
+        self.assertIn("outcross_failures", row)
+        self.assertIn("outcross_fallback_selfing_count", row)
+        self.assertIn("recombination_diagnostics", row)
+        self.assertEqual(row["effective_fitness_settings"]["pollen_discount"], 0.0)
+        self.assertIn("gradient_condition_number_design", row)
+        self.assertIn("gradient_unstable", row)
         self.assertIn("within_deme_mating_success", row["reproductive_compatibility"])
         self.assertIn("between_deme_mating_success", row["reproductive_compatibility"])
         self.assertIn("cross_species_offspring_count", row["realized_parentage"])
@@ -370,6 +390,32 @@ class BiologyReviewFixTests(unittest.TestCase):
         diagnostics = metrics["standardized_selection_gradient_diagnostics"]
         self.assertTrue(diagnostics["rank_deficient"])
         self.assertEqual(diagnostics["unidentifiable_predictors"], ["poker_score", "fecundity", "selfing"])
+
+    def test_near_collinear_full_rank_gradients_report_unstable_conditioning(self):
+        rng = random.Random(2412)
+        parent_snapshot = [
+            {"individual": str(index), "deme": 0, "species": "sp00000000",
+             "poker_score": float(index),
+             "fecundity": float(index) + (0.0001 if index % 2 else 0.0),
+             "selfing": 0.5, "age": 1.0}
+            for index in range(8)
+        ]
+        children = [
+            Individual(f"condition-child-{index}", random_genome(rng, 0), parents=(str(index), str(index)))
+            for index in range(8)
+        ]
+
+        metrics = _reproduction_metrics(parent_snapshot, children)
+
+        diagnostics = metrics["standardized_selection_gradient_diagnostics"]
+        self.assertFalse(diagnostics["rank_deficient"])
+        self.assertGreater(metrics["gradient_condition_number_design"], 30.0)
+        self.assertEqual(
+            diagnostics["gradient_condition_number_definition"],
+            "kappa(X) = sqrt(lambda_max(X'X) / lambda_min(X'X))",
+        )
+        self.assertEqual(diagnostics["gradient_unstable_condition_threshold_design"], 30.0)
+        self.assertTrue(metrics["gradient_unstable"])
 
     def test_resume_uses_checkpoint_when_run_metadata_has_uncommitted_mutable_settings(self):
         with tempfile.TemporaryDirectory() as tmp:

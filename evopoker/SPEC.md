@@ -49,14 +49,18 @@ Gene list and meaning: `evopoker/genome_spec.json` (all genes in [0,1], ordered 
   inversions (a reversed segment flag that suppresses crossover inside it with non-inverted homologs).
 - **Reproduction.** Sexual by default (two parents, one gamete each), with mate choice from
   `lh_choosiness` (fitness preference) and `lh_assortative` (genetic-similarity preference). Selfing /
-  asexual reproduction with probability from `lh_selfing`; if outcrossing is required and no mate is
-  available, no offspring is produced. Hybrid incompatibility is applied once as a mating-acceptance
+  asexual reproduction occurs with probability `0.5 * lh_selfing`. A failed outcross produces no offspring
+  by default; the optional `biology.selfing_fallback` setting (default `false`) enables reproductive assurance
+  by making a separate fallback selfing draw. `biology.pollen_discount` (default `0.5`) reduces an individual's
+  weight as an outcross pollen donor in proportion to its expressed selfing propensity; setting it to `0`
+  restores undiscounted donor weights. Hybrid incompatibility is
+  applied once as a mating-acceptance
   probability on each configured attempt, falling with genetic distance between parents
   (Dobzhansky–Muller style), which allows reproductive isolation and speciation. Species detection uses
   the success probability across all `mating_attempts`, matching reproduction. `speciation.min_mating_success`
   is the minimum success chance for species connectivity; the legacy `isolation_threshold` key is read as
   an isolation measure and converted to mating success with `1 - value`. When selection is disabled,
-  mating ignores hybrid incompatibility and species detection does too. Species clustering uses complete
+  mating ignores hybrid incompatibility and pollen discount, and species detection does too. Species clustering uses complete
   linkage: every pair across two candidate groups must clear the connectivity threshold, so one compatible
   bridge cannot chain otherwise isolated groups together.
 - **Neutral genes** (`neutral_*`) never affect play: they measure drift.
@@ -114,7 +118,8 @@ Gene list and meaning: `evopoker/genome_spec.json` (all genes in [0,1], ordered 
   regressed on within-deme z-scores and pooled across demes. Selfed offspring contribute two gametes to these
   counts. The records also include offspring counts and the realized selfed-offspring fraction. Rank-deficient
   joint gradients retain estimable coefficients and report unidentifiable coefficients as null; marginal
-  differentials remain separately labeled.
+  differentials remain separately labeled. Gradient instability uses the design condition number
+  `kappa(X) = sqrt(lambda_max(X'X) / lambda_min(X'X))` and flags values above 30.
 - **Exposure accounting.** Records include baseline-bot net bb, per-exposure participation and bb/100,
   home-deme net energy, and visitor net energy grouped by the visitors' home demes.
 
@@ -168,6 +173,14 @@ Every metrics row also records the effective fitness inputs used that season, in
 costs, simulator and policy code versions, training-panel roster ID, and the panel seat IDs actually played by
 each deme. Fossil rows carry the same settings and panel ID, plus provenance for each observation used in their
 ranking score. HGT resets score histories when it changes the recipient's expressed strategy phenotype.
+
+Adjacent strategy-locus LD samples at most 128 adults, proportionally across demes, and uses one stable
+hash-selected homolog per individual without consuming simulation RNG state. Earlier allele-level sampling
+counted both homologs of selfed/inbred adults as independent and let singleton or tiny demes produce |r|=1;
+the estimate also changed with the number of demes represented. Demes with fewer than eight sampled adults
+are now excluded. Metrics report the number of demes and adults used, mean |r|, and mean `r^2 - 1/n`
+for each deme/locus-pair sample, where n is that deme's sample size. The correction addresses the standard
+finite-sample expectation of r-squared; mean |r| remains a descriptive statistic with residual small-sample bias.
 
 ## 6. Champions, fossil record and the benchmark
 

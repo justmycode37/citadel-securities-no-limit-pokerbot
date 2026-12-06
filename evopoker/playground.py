@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 from .biology.events import apply_events
 from .biology.genetics import (
-    INDIVIDUAL_SCHEMA_VERSION, LIFE_HISTORY_GENES, NEUTRAL_GENES, STRATEGY_GENES,
+    CHROMOSOMES, INDIVIDUAL_SCHEMA_VERSION, LIFE_HISTORY_GENES, NEUTRAL_GENES, STRATEGY_GENES,
     Individual, attach_kinship_matrix, clone_individual, founder_genome, homozygous_genome,
     initialize_kinship_matrix, load_heterozygous_locus_count,
     load_homozygous_locus_count, mutation_multiplier,
@@ -34,7 +34,9 @@ from .founders import load_founders
 from . import policy as _policy_module
 
 
-CODE_VERSION = "evopoker-v9-loadcost-limppunisher-playoff"
+CODE_VERSION = "evopoker-v10-pollendiscount-diagnostics"
+PREVIOUS_CODE_VERSION = "evopoker-v9-loadcost-limppunisher-playoff"
+GRADIENT_UNSTABLE_DESIGN_CONDITION_THRESHOLD = 30.0
 KINSHIP_MODEL_VERSION = 3
 TRAINING_PANEL_FORMAT_VERSION = 2
 LEGACY_DEFAULT_BASELINE_ZOO = (
@@ -139,13 +141,14 @@ def _effective_fitness_settings(
     biology: dict[str, Any] | None = None,
 ) -> dict[str, float | bool]:
     """Return the numeric settings actually used by selection and scoring."""
+    selection_enabled = bool(ecology.get("selection_enabled", True))
     if duplicate_hand_fraction is None:
         duplicate_hand_fraction = float(ecology.get("duplicate_hand_fraction", 0.5))
-        if not ecology.get("selection_enabled", True):
+        if not selection_enabled:
             duplicate_hand_fraction = 0.0
     return {
-        "selection_enabled": bool(ecology.get("selection_enabled", True)),
-        "load_selection_active": bool(ecology.get("selection_enabled", True)),
+        "selection_enabled": selection_enabled,
+        "load_selection_active": selection_enabled,
         "selection_strength": float(ecology.get("selection_strength", 0.7)),
         "duplicate_hand_fraction": max(0.0, min(1.0, float(duplicate_hand_fraction))),
         "within_deme_fitness_weight": max(0.0, float(ecology.get("within_deme_fitness_weight", 0.15))),
@@ -158,6 +161,10 @@ def _effective_fitness_settings(
         "duplicate_noise_floor_sd_per_200_hands": max(0.0, float(ecology.get("duplicate_noise_floor_sd_per_200_hands", 5.0))),
         "load_homozygous_selection_cost": max(0.0, min(1.0, float((biology or {}).get("load_homozygous_selection_cost", 0.04)))),
         "load_heterozygous_dominance": max(0.0, min(1.0, float((biology or {}).get("load_heterozygous_dominance", 0.1)))),
+        "pollen_discount": (
+            max(0.0, min(1.0, float((biology or {}).get("pollen_discount", 0.5))))
+            if selection_enabled else 0.0
+        ),
     }
 
 
@@ -174,82 +181,97 @@ def _default_duplicate_fossil_min_hands(
     return int(math.ceil(combined_minimum * duplicate_fraction))
 
 
-def _apply_resume_config_defaults(config: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Apply this release's changed defaults to legacy checkpoints once.
+def _apply_resume_config_defaults(
+    config: dict[str, Any], *, target_code_version: str = CODE_VERSION,
+    source_code_version: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Apply only the config migrations between the checkpoint's code versions.
 
-    Values that were explicitly customized remain intact. A value matching the
-    previous duplicate-weight default is upgraded to the new default.
+    Direct v9 runs receive only the v10 pollen defaults. Older runs first receive
+    the v9 load/fitness migration, then the v10 pollen defaults. Passing no source
+    version retains the legacy behavior for callers migrating pre-v9 checkpoints.
     """
     changes: dict[str, dict[str, Any]] = {}
     biology = config.setdefault("biology", {})
     ecology = config.setdefault("ecology", {})
-    baseline_zoo = ecology.get("baseline_zoo")
-    used_legacy_default_baselines = (
-        isinstance(baseline_zoo, list) and tuple(baseline_zoo) == LEGACY_DEFAULT_BASELINE_ZOO
-    )
-    uses_shipped_default_baselines = (
-        isinstance(baseline_zoo, list)
-        and tuple(baseline_zoo) in (LEGACY_DEFAULT_BASELINE_ZOO, SHIPPED_DEFAULT_BASELINE_ZOO)
-    )
-    old_within_weight = ecology.get("within_deme_fitness_weight")
-    old_duplicate_weight = ecology.get("duplicate_fitness_weight")
-    legacy_default_weights = (
-        used_legacy_default_baselines
-        and (old_within_weight is None or (
-            isinstance(old_within_weight, (int, float))
-            and not isinstance(old_within_weight, bool)
-            and math.isclose(float(old_within_weight), 0.35, rel_tol=0.0, abs_tol=1e-12)
-        ))
-        and (old_duplicate_weight is None or (
-            isinstance(old_duplicate_weight, (int, float))
-            and not isinstance(old_duplicate_weight, bool)
-            and math.isclose(float(old_duplicate_weight), 0.65, rel_tol=0.0, abs_tol=1e-12)
-        ))
-    )
 
     def set_missing(section: dict[str, Any], key: str, value: Any, path: str) -> None:
         if key not in section:
             section[key] = value
             changes[path] = {"from": None, "to": value}
 
-    set_missing(biology, "load_homozygous_selection_cost", 0.04, "biology.load_homozygous_selection_cost")
-    set_missing(biology, "load_heterozygous_dominance", 0.1, "biology.load_heterozygous_dominance")
-    set_missing(ecology, "within_deme_fitness_weight", 0.15, "ecology.within_deme_fitness_weight")
-    if "duplicate_panel_fossil_min_hands" not in ecology:
-        combined_minimum = max(0, int(config.get("fossil_min_hands", 600)))
-        duplicate_fraction = min(1.0, max(0.0, float(ecology.get("duplicate_hand_fraction", 0.5))))
-        minimum_duplicate_hands = _default_duplicate_fossil_min_hands(
-            combined_minimum, duplicate_fraction, uses_shipped_default_baselines,
+    apply_v9 = (
+        target_code_version == PREVIOUS_CODE_VERSION
+        or source_code_version != PREVIOUS_CODE_VERSION
+    )
+    apply_v10 = target_code_version == CODE_VERSION
+    if apply_v9:
+        baseline_zoo = ecology.get("baseline_zoo")
+        used_legacy_default_baselines = (
+            isinstance(baseline_zoo, list) and tuple(baseline_zoo) == LEGACY_DEFAULT_BASELINE_ZOO
         )
-        ecology["duplicate_panel_fossil_min_hands"] = minimum_duplicate_hands
-        changes["ecology.duplicate_panel_fossil_min_hands"] = {
-            "from": None, "to": minimum_duplicate_hands,
-        }
-    if "duplicate_fitness_weight" not in ecology:
-        ecology["duplicate_fitness_weight"] = 0.85
-        changes["ecology.duplicate_fitness_weight"] = {"from": None, "to": 0.85}
-    elif (
-        legacy_default_weights
-        and isinstance(ecology["duplicate_fitness_weight"], (int, float))
-        and not isinstance(ecology["duplicate_fitness_weight"], bool)
-        and math.isclose(float(ecology["duplicate_fitness_weight"]), 0.65, rel_tol=0.0, abs_tol=1e-12)
-    ):
-        ecology["duplicate_fitness_weight"] = 0.85
-        changes["ecology.duplicate_fitness_weight"] = {"from": 0.65, "to": 0.85}
+        uses_shipped_default_baselines = (
+            isinstance(baseline_zoo, list)
+            and tuple(baseline_zoo) in (LEGACY_DEFAULT_BASELINE_ZOO, SHIPPED_DEFAULT_BASELINE_ZOO)
+        )
+        old_within_weight = ecology.get("within_deme_fitness_weight")
+        old_duplicate_weight = ecology.get("duplicate_fitness_weight")
+        legacy_default_weights = (
+            used_legacy_default_baselines
+            and (old_within_weight is None or (
+                isinstance(old_within_weight, (int, float))
+                and not isinstance(old_within_weight, bool)
+                and math.isclose(float(old_within_weight), 0.35, rel_tol=0.0, abs_tol=1e-12)
+            ))
+            and (old_duplicate_weight is None or (
+                isinstance(old_duplicate_weight, (int, float))
+                and not isinstance(old_duplicate_weight, bool)
+                and math.isclose(float(old_duplicate_weight), 0.65, rel_tol=0.0, abs_tol=1e-12)
+            ))
+        )
 
-    if legacy_default_weights and old_within_weight is not None:
-        ecology["within_deme_fitness_weight"] = 0.15
-        changes["ecology.within_deme_fitness_weight"] = {"from": old_within_weight, "to": 0.15}
+        set_missing(biology, "load_homozygous_selection_cost", 0.04, "biology.load_homozygous_selection_cost")
+        set_missing(biology, "load_heterozygous_dominance", 0.1, "biology.load_heterozygous_dominance")
+        set_missing(ecology, "within_deme_fitness_weight", 0.15, "ecology.within_deme_fitness_weight")
+        if "duplicate_panel_fossil_min_hands" not in ecology:
+            combined_minimum = max(0, int(config.get("fossil_min_hands", 600)))
+            duplicate_fraction = min(1.0, max(0.0, float(ecology.get("duplicate_hand_fraction", 0.5))))
+            minimum_duplicate_hands = _default_duplicate_fossil_min_hands(
+                combined_minimum, duplicate_fraction, uses_shipped_default_baselines,
+            )
+            ecology["duplicate_panel_fossil_min_hands"] = minimum_duplicate_hands
+            changes["ecology.duplicate_panel_fossil_min_hands"] = {
+                "from": None, "to": minimum_duplicate_hands,
+            }
+        if "duplicate_fitness_weight" not in ecology:
+            ecology["duplicate_fitness_weight"] = 0.85
+            changes["ecology.duplicate_fitness_weight"] = {"from": None, "to": 0.85}
+        elif (
+            legacy_default_weights
+            and isinstance(ecology["duplicate_fitness_weight"], (int, float))
+            and not isinstance(ecology["duplicate_fitness_weight"], bool)
+            and math.isclose(float(ecology["duplicate_fitness_weight"]), 0.65, rel_tol=0.0, abs_tol=1e-12)
+        ):
+            ecology["duplicate_fitness_weight"] = 0.85
+            changes["ecology.duplicate_fitness_weight"] = {"from": 0.65, "to": 0.85}
 
-    if (
-        isinstance(baseline_zoo, list)
-        and tuple(baseline_zoo) == LEGACY_DEFAULT_BASELINE_ZOO
-        and "limp-punisher" not in baseline_zoo
-    ):
-        baseline_zoo.append("limp-punisher")
-        changes["ecology.baseline_zoo"] = {
-            "from": list(LEGACY_DEFAULT_BASELINE_ZOO), "to": list(baseline_zoo),
-        }
+        if legacy_default_weights and old_within_weight is not None:
+            ecology["within_deme_fitness_weight"] = 0.15
+            changes["ecology.within_deme_fitness_weight"] = {"from": old_within_weight, "to": 0.15}
+
+        if (
+            isinstance(baseline_zoo, list)
+            and tuple(baseline_zoo) == LEGACY_DEFAULT_BASELINE_ZOO
+            and "limp-punisher" not in baseline_zoo
+        ):
+            baseline_zoo.append("limp-punisher")
+            changes["ecology.baseline_zoo"] = {
+                "from": list(LEGACY_DEFAULT_BASELINE_ZOO), "to": list(baseline_zoo),
+            }
+
+    if apply_v10:
+        set_missing(biology, "pollen_discount", 0.5, "biology.pollen_discount")
+        set_missing(biology, "selfing_fallback", False, "biology.selfing_fallback")
     return changes
 
 
@@ -1621,10 +1643,6 @@ def play_season(
         return accounting
 
     strength = float(ecology.get("selection_strength", 0.7))
-    prior_variance = max(0.0, float(ecology.get("selection_prior_variance", 400.0)))
-    noise_sd = max(0.0, float(ecology.get("selection_noise_sd_per_200_hands", 65.0)))
-    duplicate_prior = max(0.0, float(ecology.get("duplicate_selection_prior_variance", 1000.0)))
-    duplicate_fallback_noise = max(0.0, float(ecology.get("duplicate_selection_noise_fallback_sd_per_200_hands", 65.0)))
     scale = max(1e-9, float(ecology.get("fitness_transform_scale_bb_per_100", 50.0)))
     within_weight = max(0.0, float(ecology.get("within_deme_fitness_weight", 0.15)))
     duplicate_weight = max(0.0, float(ecology.get("duplicate_fitness_weight", 0.85)))
@@ -1638,21 +1656,9 @@ def play_season(
         combined_scores = []
         fitness_values = []
         for individual in deme:
-            within_energy_history = list(getattr(individual, "within_deme_energy_history", individual.energy_history))
-            within_hands_history = list(getattr(individual, "within_deme_hands_history", individual.hands_history))
-            has_ecology = bool(within_energy_history and within_hands_history)
-            duplicate_score_history = list(getattr(individual, "duplicate_score_history", []))
-            duplicate_hands_history = list(getattr(individual, "duplicate_hands_history", []))
-            duplicate_noise_history = list(getattr(individual, "duplicate_noise_history", []))
-            has_duplicate = bool(duplicate_score_history and duplicate_hands_history)
-            ecology_score = shrunk_bb_per_100(
-                within_energy_history, within_hands_history, prior_variance, noise_sd,
-            ) if has_ecology else 0.0
-            duplicate_score = shrunk_paired_bb_per_100(
-                duplicate_score_history, duplicate_hands_history, duplicate_noise_history,
-                duplicate_prior, duplicate_fallback_noise,
-            ) if has_duplicate else 0.0
-            active_weights = (within_weight if has_ecology else 0.0, duplicate_weight if has_duplicate else 0.0)
+            ecology_score, duplicate_score, active_weights, has_ecology, has_duplicate, combined_score = (
+                _individual_fitness_score_components(individual, ecology)
+            )
             weight_total = sum(active_weights)
             if weight_total <= 0.0:
                 individual.fitness = 1.0
@@ -1661,9 +1667,6 @@ def play_season(
                 continue
             weighted_ecology_contributions.append(active_weights[0] * ecology_score / weight_total)
             weighted_duplicate_contributions.append(active_weights[1] * duplicate_score / weight_total)
-            combined_score = (
-                active_weights[0] * ecology_score + active_weights[1] * duplicate_score
-            ) / weight_total
             individual.fitness = energy_fitness(combined_score, 100, strength, scale)
             if has_ecology:
                 ecology_scores.append(ecology_score)
@@ -1718,34 +1721,46 @@ def _duplicate_fossil_score(individual: Individual, ecology: dict[str, Any]) -> 
     return shrunk_paired_bb_per_100(
         score_history, hands_history,
         list(getattr(individual, "duplicate_noise_history", [])),
-        float(ecology.get("duplicate_selection_prior_variance", 1000.0)),
-        float(ecology.get("duplicate_selection_noise_fallback_sd_per_200_hands", 65.0)),
+        max(0.0, float(ecology.get("duplicate_selection_prior_variance", 1000.0))),
+        max(0.0, float(ecology.get("duplicate_selection_noise_fallback_sd_per_200_hands", 65.0))),
     )
 
 
 def _individual_combined_score(individual: Individual, ecology: dict[str, Any]) -> float:
+    return _individual_fitness_score_components(individual, ecology)[-1]
+
+
+def _individual_fitness_score_components(
+    individual: Individual, ecology: dict[str, Any],
+) -> tuple[float, float, tuple[float, float], bool, bool, float]:
+    """Compute the active score components and normalized score used by fitness."""
+    if not ecology.get("selection_enabled", True):
+        return 0.0, 0.0, (0.0, 0.0), False, False, 0.0
     within_energy_history = list(getattr(individual, "within_deme_energy_history", individual.energy_history))
     within_hands_history = list(getattr(individual, "within_deme_hands_history", individual.hands_history))
     has_ecology = bool(within_energy_history and within_hands_history)
     duplicate_score = _duplicate_fossil_score(individual, ecology)
     has_duplicate = duplicate_score is not None
-    if not has_ecology and not has_duplicate:
-        return 0.0
     ecology_score = shrunk_bb_per_100(
         within_energy_history, within_hands_history,
-        float(ecology.get("selection_prior_variance", 400.0)),
-        float(ecology.get("selection_noise_sd_per_200_hands", 65.0)),
-    )
+        max(0.0, float(ecology.get("selection_prior_variance", 400.0))),
+        max(0.0, float(ecology.get("selection_noise_sd_per_200_hands", 65.0))),
+    ) if has_ecology else 0.0
     if duplicate_score is None:
-        return ecology_score
-    if not has_ecology:
-        return duplicate_score
+        duplicate_score = 0.0
     within_weight = max(0.0, float(ecology.get("within_deme_fitness_weight", 0.15)))
     duplicate_weight = max(0.0, float(ecology.get("duplicate_fitness_weight", 0.85)))
-    weight_total = within_weight + duplicate_weight
+    active_weights = (
+        within_weight if has_ecology else 0.0,
+        duplicate_weight if has_duplicate else 0.0,
+    )
+    weight_total = sum(active_weights)
     if weight_total <= 0.0:
-        return 0.0
-    return (within_weight * ecology_score + duplicate_weight * duplicate_score) / weight_total
+        return ecology_score, duplicate_score, active_weights, has_ecology, has_duplicate, 0.0
+    combined_score = (
+        active_weights[0] * ecology_score + active_weights[1] * duplicate_score
+    ) / weight_total
+    return ecology_score, duplicate_score, active_weights, has_ecology, has_duplicate, combined_score
 
 
 def _fossil_score(individual: Individual, ecology: dict[str, Any]) -> float:
@@ -1843,6 +1858,7 @@ def _selection_parent_snapshot(
 
 def _reproduction_metrics(
     parent_snapshot: list[dict[str, Any]], children: list[Individual],
+    reproductive_diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Summarize gamete contributions, marginal differentials and joint gradients."""
     parent_counts: Counter[str] = Counter()
@@ -1970,8 +1986,14 @@ def _reproduction_metrics(
         active_response = [gradient_response[i] for i in active_traits]
         active_coefficients, rank = _solve_linear_system(active_gram, active_response)
     else:
+        active_gram = []
         active_coefficients, rank = [], 0
     rank_deficient = bool(active_traits and rank < len(active_traits))
+    gradient_condition_number_design = _symmetric_matrix_condition_number(active_gram)
+    gradient_unstable = rank_deficient or (
+        gradient_condition_number_design is not None
+        and gradient_condition_number_design > GRADIENT_UNSTABLE_DESIGN_CONDITION_THRESHOLD
+    )
     identifiable_local_indices = set()
     for local_index in range(len(active_traits)):
         reduced = [
@@ -2002,7 +2024,19 @@ def _reproduction_metrics(
         selection_differentials["covariance_offspring_count_load_heterozygous_loci"] = covariance(heterozygous_load_by_id)
     if has_mutation_predictor:
         selection_differentials["covariance_offspring_count_expressed_mutation_rate"] = covariance(mutation_rate_by_id)
-    return {
+    raw_diagnostics = reproductive_diagnostics or {}
+    recombination = raw_diagnostics.get("recombination", {})
+    gamete_count = max(0, int(recombination.get("gamete_count", 0)))
+    raw_switch_counts = recombination.get("realized_switch_counts_by_chromosome", {})
+    mean_switches_by_chromosome = {
+        chromosome: (
+            int(raw_switch_counts.get(chromosome, 0)) / gamete_count
+            if gamete_count else None
+        )
+        for chromosome in CHROMOSOMES
+    }
+    switch_means = [value for value in mean_switches_by_chromosome.values() if value is not None]
+    result = {
         "offspring_count": len(children),
         "selfed_offspring_count": selfed,
         "selfed_offspring_fraction": selfed / len(children) if children else 0.0,
@@ -2028,9 +2062,17 @@ def _reproduction_metrics(
             "active_predictor_count": len(active_traits),
             "design_rank": rank,
             "rank_deficient": rank_deficient,
+            "gradient_condition_number_design": gradient_condition_number_design,
+            "gradient_condition_number_definition": (
+                "kappa(X) = sqrt(lambda_max(X'X) / lambda_min(X'X))"
+            ),
+            "gradient_unstable": gradient_unstable,
+            "gradient_unstable_condition_threshold_design": GRADIENT_UNSTABLE_DESIGN_CONDITION_THRESHOLD,
             "unidentifiable_predictors": unidentifiable_predictors,
             "rank_deficient_fallback": "identifiable_coefficients_only" if rank_deficient else None,
         },
+        "gradient_condition_number_design": gradient_condition_number_design,
+        "gradient_unstable": gradient_unstable,
         "realized_parentage": {
             "cross_deme_offspring_count": cross_deme,
             "cross_deme_offspring_fraction": cross_deme / len(children) if children else 0.0,
@@ -2038,6 +2080,20 @@ def _reproduction_metrics(
             "cross_species_offspring_fraction": cross_species / len(children) if children else 0.0,
         },
     }
+    for key in (
+        "outcross_attempts", "outcross_failures", "outcross_mate_rejections",
+        "outcross_no_eligible_donor_count", "outcross_no_mate_count",
+        "outcross_fallback_selfing_count", "outcross_failed_reproduction_count",
+    ):
+        result[key] = max(0, int(raw_diagnostics.get(key, 0)))
+    result["recombination_diagnostics"] = {
+        "gamete_count": gamete_count,
+        "mean_realized_homolog_switches_by_chromosome": mean_switches_by_chromosome,
+        "mean_realized_homolog_switches_per_gamete_per_chromosome": (
+            sum(switch_means) / len(switch_means) if switch_means else None
+        ),
+    }
+    return result
 
 
 def _solve_linear_system(matrix: list[list[float]], vector: list[float]) -> tuple[list[float], int]:
@@ -2074,6 +2130,58 @@ def _solve_linear_system(matrix: list[list[float]], vector: list[float]) -> tupl
     for row, column in enumerate(pivot_columns):
         solution[column] = augmented[row][-1]
     return solution, len(pivot_columns)
+
+
+def _symmetric_matrix_condition_number(matrix: list[list[float]]) -> float | None:
+    """Estimate the design condition number from a symmetric normal matrix.
+
+    The selection-gradient solver has at most seven predictors, so a Jacobi
+    eigensolver is inexpensive and avoids a numerical-library dependency.
+    """
+    size = len(matrix)
+    if size == 0:
+        return None
+    values = [list(map(float, row)) for row in matrix]
+    for _ in range(max(1, 50 * size * size)):
+        p, q, largest_off_diagonal = 0, 0, 0.0
+        for row in range(size):
+            for column in range(row + 1, size):
+                magnitude = abs(values[row][column])
+                if magnitude > largest_off_diagonal:
+                    p, q, largest_off_diagonal = row, column, magnitude
+        diagonal_scale = max((abs(values[index][index]) for index in range(size)), default=0.0)
+        if largest_off_diagonal <= max(1e-15, diagonal_scale * 1e-14):
+            break
+        off_diagonal = values[p][q]
+        tau = (values[q][q] - values[p][p]) / (2.0 * off_diagonal)
+        tangent = (
+            math.copysign(1.0, tau) / (abs(tau) + math.sqrt(1.0 + tau * tau))
+            if tau else 1.0
+        )
+        cosine = 1.0 / math.sqrt(1.0 + tangent * tangent)
+        sine = tangent * cosine
+        pp, qq = values[p][p], values[q][q]
+        values[p][p] = pp - tangent * off_diagonal
+        values[q][q] = qq + tangent * off_diagonal
+        values[p][q] = values[q][p] = 0.0
+        for index in range(size):
+            if index in (p, q):
+                continue
+            ip, iq = values[index][p], values[index][q]
+            values[index][p] = values[p][index] = cosine * ip - sine * iq
+            values[index][q] = values[q][index] = sine * ip + cosine * iq
+    eigenvalues = [values[index][index] for index in range(size)]
+    maximum = max(eigenvalues, default=0.0)
+    minimum = min(eigenvalues, default=0.0)
+    if maximum <= 0.0:
+        return None
+    minimum_tolerance = max(1e-15, maximum * 1e-15)
+    if minimum <= minimum_tolerance:
+        # Report a finite lower bound when roundoff makes the smallest eigenvalue
+        # indistinguishable from zero; this must still trip the instability flag.
+        return max(1.0, math.sqrt(maximum / minimum_tolerance))
+    # Eigenvalues of X'X are squared singular values of the standardized design.
+    return math.sqrt(maximum / minimum)
 
 
 def _append_generation_outputs(
@@ -2305,7 +2413,9 @@ def resume_run(
         old_code_version = str(checkpoint.get("code_version") or "6aeae03")
         _backfill_score_history_provenance(checkpoint, directory)
         config_default_changes = (
-            _apply_resume_config_defaults(checkpoint["config"])
+            _apply_resume_config_defaults(
+                checkpoint["config"], source_code_version=old_code_version,
+            )
             if old_code_version != CODE_VERSION else {}
         )
         if metadata is not None:
@@ -2318,6 +2428,10 @@ def resume_run(
             checkpoint["config"].setdefault("runtime", {})["workers"] = min(2, max(1, int(workers)))
         if checkpoint.get("individual_schema_version") in (None, 1):
             checkpoint["individual_schema_version"] = INDIVIDUAL_SCHEMA_VERSION
+        if old_code_version != CODE_VERSION:
+            # Recovery needs the original source version to repeat precisely the
+            # same migration if checkpoint commit succeeds but run.json replace fails.
+            checkpoint["config_migration_from_version"] = old_code_version
         checkpoint["code_version"] = CODE_VERSION
         _validate_checkpoint(checkpoint, directory, metadata)
 
@@ -2390,15 +2504,26 @@ def _recover_interrupted_config_migration(
     replace is interrupted, only the known default migration may explain the
     identity mismatch; any custom or unrelated config difference still fails.
     """
+    checkpoint_code_version = checkpoint.get("code_version")
     if (
-        checkpoint.get("code_version") != CODE_VERSION
+        checkpoint_code_version not in (CODE_VERSION, PREVIOUS_CODE_VERSION)
         or not isinstance(checkpoint.get("config"), dict)
         or not isinstance(metadata.get("config"), dict)
         or _run_identity_config(checkpoint["config"]) == _run_identity_config(metadata["config"])
     ):
         return metadata
+    source_code_version = checkpoint.get("config_migration_from_version")
+    if checkpoint_code_version == PREVIOUS_CODE_VERSION:
+        # The historical v9 updater had no source marker; its only migration
+        # target was v9, so a stale config is necessarily pre-v9.
+        source_code_version = None
+    elif not isinstance(source_code_version, str):
+        return metadata
     migrated_config = json.loads(json.dumps(metadata["config"]))
-    changes = _apply_resume_config_defaults(migrated_config)
+    changes = _apply_resume_config_defaults(
+        migrated_config, target_code_version=checkpoint_code_version,
+        source_code_version=source_code_version,
+    )
     if changes and _run_identity_config(migrated_config) == _run_identity_config(checkpoint["config"]):
         recovered = dict(metadata)
         recovered["config"] = migrated_config
@@ -2591,6 +2716,7 @@ def _continue_generations(checkpoint: dict[str, Any], run_dir: Path, play_table:
                 "duplicate_selection_noise_fallback_sd_per_200_hands",
                 "duplicate_noise_floor_sd_per_200_hands",
                 "load_homozygous_selection_cost", "load_heterozygous_dominance",
+                "pollen_discount",
                 "duplicate_panel_fossil_min_hands",
             )
             if key in effective_settings
@@ -2638,10 +2764,12 @@ def _continue_generations(checkpoint: dict[str, Any], run_dir: Path, play_table:
         parent_snapshot = _selection_parent_snapshot(
             population, ecology, config.get("biology", {}), mutagen,
         )
+        reproduction_diagnostics: dict[str, Any] = {}
         next_population, next_id, children = reproduce_generation(
             population, capacities, generation, rng, config, next_id, mutagen,
+            reproduction_diagnostics=reproduction_diagnostics,
         )
-        metrics.update(_reproduction_metrics(parent_snapshot, children))
+        metrics.update(_reproduction_metrics(parent_snapshot, children, reproduction_diagnostics))
         migration_proposals: list[dict[str, Any]] = []
         move_records = migrate(
             next_population, float(migration_cfg.get("rate", 0.01)),

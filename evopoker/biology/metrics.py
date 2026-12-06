@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 from typing import Any
 
 from .genetics import (
-    GENE_LOCATIONS, GENE_NAMES, NEUTRAL_GENES, STRATEGY_GENES, Individual,
+    GENE_LOCATIONS, GENE_NAMES, GENES_BY_CHROMOSOME, NEUTRAL_GENES, STRATEGY_GENES, Individual,
     deleterious_load_frequency, load_heterozygous_locus_count,
     load_homozygous_locus_count, mutation_multiplier,
 )
@@ -55,6 +56,111 @@ def allele_diversity(individuals: list[Individual], genes: tuple[str, ...] = GEN
         values = [value for individual in individuals for value in _gene_allele_values(individual, gene)]
         values_by_gene.append(_mean_pairwise_distance(values))
     return sum(values_by_gene) / len(values_by_gene)
+
+
+def _adjacent_strategy_locus_ld(
+    demes: list[list[Individual]], sample_limit: int = 128,
+) -> dict[str, Any]:
+    """Return adjacent-locus LD from one deterministic haplotype per adult.
+
+    Samples are bounded and stratified across demes without consuming evolution
+    RNG state. A stable hash chooses homolog 0 or 1 per individual so the two
+    homologs of an inbred individual are not treated as independent samples.
+    Demes with fewer than eight sampled individuals are excluded because their
+    raw |r| and r-squared estimates are dominated by finite-sample noise.
+    """
+    minimum_deme_sample_size = 8
+    deme_sizes = [len(deme) for deme in demes]
+    population_size = sum(deme_sizes)
+    sample_size = min(max(0, int(sample_limit)), population_size)
+    sample_counts = [
+        sample_size * deme_size // population_size if population_size else 0
+        for deme_size in deme_sizes
+    ]
+    remainder_order = sorted(
+        range(len(deme_sizes)),
+        key=lambda index: (-(sample_size * deme_sizes[index] % population_size), index)
+        if population_size else (0, index),
+    )
+    remaining = sample_size - sum(sample_counts)
+    for index in remainder_order[:remaining]:
+        sample_counts[index] += 1
+    samples_by_deme: list[list[Individual]] = []
+    for deme, count in zip(demes, sample_counts):
+        samples_by_deme.append([
+            deme[min(len(deme) - 1, int((sample_index + 0.5) * len(deme) / count))]
+            for sample_index in range(count)
+        ] if count > 0 else [])
+    eligible_samples = [
+        sample if len(sample) >= minimum_deme_sample_size else []
+        for sample in samples_by_deme
+    ]
+    selected_haplotypes = [
+        [
+            (
+                individual,
+                hashlib.blake2b(
+                    str(individual.id).encode("utf-8"), digest_size=1,
+                    person=b"evopokerLD-v1",
+                ).digest()[0] & 1,
+            )
+            for individual in sample
+        ]
+        for sample in eligible_samples
+    ]
+    strategy = set(STRATEGY_GENES)
+    absolute_correlations: list[float] = []
+    corrected_r_squared: list[float] = []
+    observed_locus_pairs: set[tuple[str, int, int]] = set()
+    for chromosome, genes in GENES_BY_CHROMOSOME.items():
+        loci = [(index, gene) for index, gene in enumerate(genes) if gene in strategy]
+        for (left_index, _), (right_index, _) in zip(loci, loci[1:]):
+            for sample in selected_haplotypes:
+                deme_sample_size = len(sample)
+                if deme_sample_size < minimum_deme_sample_size:
+                    continue
+                left_values = [
+                    float(individual.genome["chromosomes"][chromosome][homolog]["alleles"][left_index]["value"])
+                    for individual, homolog in sample
+                ]
+                right_values = [
+                    float(individual.genome["chromosomes"][chromosome][homolog]["alleles"][right_index]["value"])
+                    for individual, homolog in sample
+                ]
+                left_mean = sum(left_values) / len(left_values)
+                right_mean = sum(right_values) / len(right_values)
+                left_variance = sum((value - left_mean) ** 2 for value in left_values)
+                right_variance = sum((value - right_mean) ** 2 for value in right_values)
+                if left_variance <= 1e-15 or right_variance <= 1e-15:
+                    continue
+                covariance = sum(
+                    (left - left_mean) * (right - right_mean)
+                    for left, right in zip(left_values, right_values)
+                )
+                correlation = max(
+                    -1.0, min(1.0, covariance / math.sqrt(left_variance * right_variance)),
+                )
+                absolute_correlations.append(abs(correlation))
+                corrected_r_squared.append(correlation * correlation - 1.0 / deme_sample_size)
+                observed_locus_pairs.add((chromosome, left_index, right_index))
+    sample_counts_used = [len(sample) for sample in eligible_samples]
+    return {
+        "mean_abs_r": (
+            sum(absolute_correlations) / len(absolute_correlations)
+            if absolute_correlations else None
+        ),
+        "mean_r_squared_corrected": (
+            sum(corrected_r_squared) / len(corrected_r_squared)
+            if corrected_r_squared else None
+        ),
+        "adjacent_strategy_locus_pair_count": len(observed_locus_pairs),
+        "deme_locus_pair_sample_count": len(absolute_correlations),
+        "sample_deme_count": sum(count >= minimum_deme_sample_size for count in sample_counts_used),
+        "sample_individual_count": sum(sample_counts_used),
+        "sample_individual_count_by_deme": sample_counts_used,
+        "minimum_deme_sample_size": minimum_deme_sample_size,
+        "sample_limit": max(0, int(sample_limit)),
+    }
 
 
 def _heterozygosity(individuals: list[Individual], genes: tuple[str, ...]) -> float:
@@ -241,6 +347,7 @@ def snapshot_metrics(
         })
     return {
         "generation": generation,
+        "population_snapshot_phase": "pre_reproduction",
         "population_by_deme": [len(deme) for deme in demes],
         "capacity_by_deme": list(capacities),
         "mean_energy": sum(energies) / len(energies) if energies else 0.0,
@@ -249,6 +356,7 @@ def snapshot_metrics(
         "max_energy_by_deme": [max((ind.energy for ind in deme), default=0.0) for deme in demes],
         "allele_frequencies": gene_freqs,
         "heterozygosity": {"overall": mean_all, "neutral": mean_neutral, "strategy": mean_strategy},
+        "linkage_disequilibrium": _adjacent_strategy_locus_ld(demes),
         "heterozygosity_by_deme": h_exp_by_deme,
         "neutral_heterozygosity_by_deme": neutral_by_deme,
         "neutral_heterozygosity_log_slope": slope,

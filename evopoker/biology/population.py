@@ -133,11 +133,14 @@ def choose_mate(
     hybrid_strength: float = 10.0, selection_enabled: bool = True,
     load_homozygous_cost: float = 0.04,
     load_heterozygous_dominance: float = 0.1,
+    pollen_discount: float = 0.5,
+    donor_pollen_availability: dict[str, float] | None = None,
 ) -> Individual | None:
     p = phenotype(parent.genome)
     choosiness = p["lh_choosiness"] if selection_enabled else 0.0
     assortative = p["lh_assortative"] if selection_enabled else 0.5
     weights: list[float] = []
+    pollen_discount = min(1.0, max(0.0, float(pollen_discount)))
     for mate in candidates:
         dist = genetic_distance(parent.genome, mate.genome)
         # assortative=1 favors similarity; 0 favors dissimilarity.
@@ -147,18 +150,32 @@ def choose_mate(
         load_fitness = load_fitness_multiplier(
             mate.genome, load_homozygous_cost, load_heterozygous_dominance,
         ) if selection_enabled else 1.0
+        if selection_enabled and pollen_discount > 0.0:
+            pollen_availability = (
+                donor_pollen_availability[mate.id]
+                if donor_pollen_availability is not None
+                else 1.0 - pollen_discount * phenotype(mate.genome)["lh_selfing"]
+            )
+        else:
+            pollen_availability = 1.0
         # Compatibility is checked once at mating acceptance. Applying it here
         # too would square the hybrid penalty and distort modeled isolation.
-        weights.append(preference * sexual_selection * load_fitness)
-    if not any(weight > 0.0 for weight in weights):
+        weights.append(preference * sexual_selection * load_fitness * pollen_availability)
+    eligible = [
+        (mate, weight) for mate, weight in zip(candidates, weights) if weight > 0.0
+    ]
+    if not eligible:
         return None
-    return _weighted_choice(candidates, weights, rng)
+    return _weighted_choice(
+        [mate for mate, _ in eligible], [weight for _, weight in eligible], rng,
+    )
 
 
 def reproduce_generation(
     demes: list[list[Individual]], capacities: list[int], generation: int,
     rng: random.Random, config: dict[str, Any], next_id: int,
     mutagen_multiplier: float = 1.0,
+    *, reproduction_diagnostics: dict[str, Any] | None = None,
 ) -> tuple[list[list[Individual]], int, list[Individual]]:
     """Age/survive adults, then sample offspring until each deme approaches K.
 
@@ -180,6 +197,18 @@ def reproduce_generation(
     hybrid_strength = float(biology.get("hybrid_incompatibility", 10.0))
     load_homozygous_cost = float(biology.get("load_homozygous_selection_cost", 0.04))
     load_heterozygous_dominance = float(biology.get("load_heterozygous_dominance", 0.1))
+    pollen_discount = min(1.0, max(0.0, float(biology.get("pollen_discount", 0.5))))
+    selfing_fallback = bool(biology.get("selfing_fallback", False))
+    if reproduction_diagnostics is not None:
+        for key in (
+            "outcross_attempts", "outcross_failures", "outcross_mate_rejections",
+            "outcross_no_eligible_donor_count", "outcross_no_mate_count",
+            "outcross_fallback_selfing_count", "outcross_failed_reproduction_count",
+        ):
+            reproduction_diagnostics.setdefault(key, 0)
+        recombination = reproduction_diagnostics.setdefault("recombination", {})
+    else:
+        recombination = None
     survivors_by_deme: list[list[Individual]] = []
     for deme in demes:
         survivors: list[Individual] = []
@@ -218,6 +247,12 @@ def reproduce_generation(
         adults = [item for item in survivors if item.age >= 1 and item.energy_history]
         newborns: list[Individual] = []
         if adults and len(survivors) < capacity:
+            donor_pollen_availability = None
+            if selection_enabled and pollen_discount > 0.0:
+                donor_pollen_availability = {
+                    adult.id: 1.0 - pollen_discount * phenotype(adult.genome)["lh_selfing"]
+                    for adult in adults
+                }
             weights = _parent_weights(
                 adults, float(ecology.get("parent_selection_strength", 1.0)), fecundity_strength,
                 selection_enabled, load_homozygous_cost, load_heterozygous_dominance,
@@ -227,35 +262,53 @@ def reproduce_generation(
                 continue
             for _ in range(capacity - len(survivors)):
                 parent_a = _weighted_choice(adults, weights, rng)
-                selfing_probability = phenotype(parent_a.genome)["lh_selfing"] * 0.5
+                selfing_propensity = phenotype(parent_a.genome)["lh_selfing"]
+                selfing_probability = selfing_propensity * 0.5
                 selfing = rng.random() < selfing_probability
                 if selfing:
                     parent_b = parent_a
-                    successful_mating = True
                 else:
+                    if reproduction_diagnostics is not None:
+                        reproduction_diagnostics["outcross_attempts"] += 1
                     mates = [candidate for candidate in adults if candidate.id != parent_a.id]
                     if not mates:
-                        # Enforce outcrossing when no compatible mate exists.
-                        continue
-                    successful_mating = False
-                    parent_b = parent_a
-                    for _attempt in range(max(1, int(ecology.get("mating_attempts", 3)))):
-                        candidate = choose_mate(
-                            parent_a, mates, rng, hybrid_strength, selection_enabled,
-                            load_homozygous_cost, load_heterozygous_dominance,
-                        )
-                        if candidate is None:
+                        if reproduction_diagnostics is not None:
+                            reproduction_diagnostics["outcross_no_mate_count"] += 1
+                        parent_b = None
+                    else:
+                        parent_b = None
+                        for _attempt in range(max(1, int(ecology.get("mating_attempts", 3)))):
+                            candidate = choose_mate(
+                                parent_a, mates, rng, hybrid_strength, selection_enabled,
+                                load_homozygous_cost, load_heterozygous_dominance,
+                                pollen_discount,
+                                donor_pollen_availability,
+                            )
+                            if candidate is None:
+                                if reproduction_diagnostics is not None:
+                                    reproduction_diagnostics["outcross_no_eligible_donor_count"] += 1
+                                break
+                            compatibility = math.exp(-hybrid_strength * genetic_distance(parent_a.genome, candidate.genome) ** 2) if selection_enabled else 1.0
+                            if rng.random() <= compatibility:
+                                parent_b = candidate
+                                break
+                            if reproduction_diagnostics is not None:
+                                reproduction_diagnostics["outcross_mate_rejections"] += 1
+                    if parent_b is None:
+                        if reproduction_diagnostics is not None:
+                            reproduction_diagnostics["outcross_failures"] += 1
+                        if selfing_fallback and rng.random() < selfing_probability:
+                            parent_b = parent_a
+                            if reproduction_diagnostics is not None:
+                                reproduction_diagnostics["outcross_fallback_selfing_count"] += 1
+                        else:
+                            if reproduction_diagnostics is not None:
+                                reproduction_diagnostics["outcross_failed_reproduction_count"] += 1
                             continue
-                        compatibility = math.exp(-hybrid_strength * genetic_distance(parent_a.genome, candidate.genome) ** 2) if selection_enabled else 1.0
-                        if rng.random() <= compatibility:
-                            parent_b = candidate
-                            successful_mating = True
-                            break
-                    if not successful_mating:
-                        continue
                 child = make_offspring(
                     f"i{next_id:09d}", parent_a, parent_b, rng, generation + 1,
                     deme_index, mutation_rate, mutagen_multiplier,
+                    recombination_diagnostics=recombination,
                 )
                 next_id += 1
                 child.energy = 0.0
