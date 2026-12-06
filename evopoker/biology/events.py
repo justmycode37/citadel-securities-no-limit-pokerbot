@@ -75,6 +75,7 @@ def _immigrant(
             birth_generation=generation, deme=deme, parents=(None, None),
             founder="random", species="founder", ancestry={"neon": 0.0, "sol": 0.0, "opus": 0.0, "random": 1.0},
             birth_mode=birth_mode,
+            founder_genome_origin="fresh_random_draw",
         )
         if isinstance(source.kinship, dict) and source.kinship:
             attach_kinship_matrix([immigrant], source.kinship)
@@ -169,7 +170,7 @@ def apply_events(
                     source = rng.choice(founder_pool)
                     demes[target].append(_immigrant(source, new_id, generation, target, rng, fresh, "founder"))
                 else:
-                    demes[target].append(Individual(new_id(), random_genome(rng, load_loci), age=1, birth_generation=generation, deme=target, species="founder", ancestry={"neon": 0.0, "sol": 0.0, "opus": 0.0, "random": 1.0}, birth_mode="founder"))
+                    demes[target].append(Individual(new_id(), random_genome(rng, load_loci), age=1, birth_generation=generation, deme=target, species="founder", ancestry={"neon": 0.0, "sol": 0.0, "opus": 0.0, "random": 1.0}, birth_mode="founder", founder_genome_origin="fresh_random_draw"))
             chosen_deme = target
             had_effect = True
             affected_demes.add(target)
@@ -298,7 +299,7 @@ def apply_events(
                     source = rng.choice(sources)
                     demes[target].append(_immigrant(source, new_id, generation, target, rng, fresh, "immigrant"))
                 else:
-                    demes[target].append(Individual(new_id(), random_genome(rng, load_loci), age=1, birth_generation=generation, deme=target, species="invader", ancestry={"neon": 0.0, "sol": 0.0, "opus": 0.0, "random": 1.0}, birth_mode="immigrant"))
+                    demes[target].append(Individual(new_id(), random_genome(rng, load_loci), age=1, birth_generation=generation, deme=target, species="invader", ancestry={"neon": 0.0, "sol": 0.0, "opus": 0.0, "random": 1.0}, birth_mode="immigrant", founder_genome_origin="fresh_random_draw"))
             chosen_deme = target
             had_effect = count > 0
             if had_effect:

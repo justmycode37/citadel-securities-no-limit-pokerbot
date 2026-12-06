@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import sys
@@ -13,12 +14,18 @@ from .arena import _build_policy
 from .baselines import BASELINE_NAMES
 from .cards import cards_text
 from .engine import play_hand
-from .benchmark import CHAMPION_DEFAULT_DEAL_SETS, DEFAULT_DEAL_SETS, run_benchmark
+from .benchmark import (CHAMPION_DEFAULT_DEAL_SETS,
+                        CHAMPION_FINAL_DEFAULT_DEAL_SETS,
+                        CHAMPION_FINAL_SESSION_HANDS,
+                        CHAMPION_VALIDATION_SESSION_HANDS,
+                        DEFAULT_DEAL_SETS, run_benchmark)
 from .policy import STRATEGY_GENES
 
 MIN_SHORTLIST_HANDS = 600
 MAX_HELD_OUT_FOSSILS = 12
-DEFAULT_CHAMPION_SHORTLIST = 2
+DEFAULT_CHAMPION_POOL_SIZE = 24
+DEFAULT_CHAMPION_SHORTLIST = 3
+CHAMPION_GENERATION_BIN_SIZE = 25
 
 
 def _load_json(path: str | Path) -> Any:
@@ -96,7 +103,9 @@ def _run_seed(path: str | Path) -> int | None:
 def _run_seed_values(path: str | Path) -> set[str]:
     """Read every recognized metadata seed so contradictory aliases stay visible."""
     source = Path(path).expanduser().resolve()
-    run_dir = source if source.is_dir() else source.parent
+    run_dir = _run_metadata_directory(source)
+    if run_dir is None:
+        return set()
     metadata = run_dir / "run.json"
     try:
         if not metadata.is_file():
@@ -137,7 +146,9 @@ def _run_seed_values(path: str | Path) -> set[str]:
 
 def _run_id(path: str | Path) -> str | None:
     source = Path(path).expanduser().resolve()
-    run_dir = source if source.is_dir() else source.parent
+    run_dir = _run_metadata_directory(source)
+    if run_dir is None:
+        return None
     metadata = run_dir / "run.json"
     try:
         if not metadata.is_file():
@@ -148,6 +159,42 @@ def _run_id(path: str | Path) -> str | None:
     if isinstance(data, dict):
         return _normalize_run_id(data.get("run_id"))
     return None
+
+
+def _run_metadata_directory(source: Path) -> Path | None:
+    """Read run.json only when the caller supplied a run directory.
+
+    Explicit file inputs are standalone archives, even when named
+    ``fossils.jsonl`` beside an unrelated run.json; they need row identity or
+    a file-hash-bound provenance sidecar.
+    """
+    if source.is_dir():
+        return source
+    return None
+
+
+def _file_manifest_identity(path: Path) -> tuple[set[str], set[str]]:
+    """Read provenance from a sidecar only when its SHA-256 binds this file."""
+    manifest_path = Path(f"{path}.provenance.json")
+    try:
+        manifest = _load_json(manifest_path)
+        if not isinstance(manifest, dict):
+            return set(), set()
+        expected = str(manifest.get("sha256", "")).strip().lower()
+        digest = hashlib.sha256()
+        with path.open("rb") as file:
+            for chunk in iter(lambda: file.read(1024 * 1024), b""):
+                digest.update(chunk)
+        actual = digest.hexdigest()
+        if expected != actual:
+            return set(), set()
+    except (OSError, RuntimeError, ValueError, TypeError, RecursionError):
+        return set(), set()
+    seeds = {seed for raw in (manifest.get("run_seed"), manifest.get("seed"))
+             if (seed := _normalize_run_seed(raw)) is not None}
+    run_ids = {run_id for raw in (manifest.get("run_id"),)
+               if (run_id := _normalize_run_id(raw)) is not None}
+    return seeds, run_ids
 
 
 def _normalize_run_seed(value: Any) -> str | None:
@@ -172,7 +219,7 @@ def _normalize_run_id(value: Any) -> str | None:
 
 def _provenance_identity(path: str | Path) -> dict[str, Any]:
     """Read all seed/run-ID evidence without hiding conflicts or missing rows."""
-    source = Path(path).expanduser()
+    source = Path(path).expanduser().resolve()
     seed_values: set[str] = set()
     run_id_values: set[str] = set()
     row_keys: list[set[str]] = []
@@ -187,6 +234,14 @@ def _provenance_identity(path: str | Path) -> dict[str, Any]:
         metadata_keys.add("run_id")
 
     fossil_path = source / "fossils.jsonl" if source.is_dir() else source
+    if not source.is_dir() and _run_metadata_directory(source) is None:
+        manifest_seeds, manifest_run_ids = _file_manifest_identity(source)
+        if manifest_seeds:
+            seed_values.update(manifest_seeds)
+            metadata_keys.add("seed")
+        if manifest_run_ids:
+            run_id_values.update(manifest_run_ids)
+            metadata_keys.add("run_id")
     usable_rows = 0
     if fossil_path.is_file():
         for record in _fossil_records(fossil_path):
@@ -259,8 +314,9 @@ def _require_different_runs(candidate_run: str | Path, other_run: str | Path,
     if allow_unverified:
         return False
     raise ValueError(
-        f"held-out provenance is unknown for {other_label}; provide a different run seed or run id, "
-        "or use --allow-unverified-heldout to label the result unverified"
+        f"held-out provenance is unknown for {other_label}; provide row-level run_seed/run_id values "
+        "or a SHA-256-bound <file>.provenance.json manifest, or use "
+        "--allow-unverified-heldout to label the result unverified"
     )
 
 
@@ -279,8 +335,9 @@ def _require_known_provenance(path: str | Path, label: str,
     if allow_unverified:
         return False
     raise ValueError(
-        f"held-out provenance is unknown for {label}; provide run_seed/run_id on every fossil row "
-        "or a run.json, or use --allow-unverified-heldout to label the result unverified"
+        f"held-out provenance is unknown for {label}; provide run_seed/run_id on every fossil row, "
+        "a canonical run.json, or a SHA-256-bound <file>.provenance.json manifest, or use "
+        "--allow-unverified-heldout to label the result unverified"
     )
 
 
@@ -300,6 +357,170 @@ def _shortlist_score(record: dict[str, Any]) -> tuple[float, str] | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return (score, source) if math.isfinite(score) else None
+
+
+def _record_generation(record: dict[str, Any], fallback: int) -> int:
+    try:
+        value = float(record.get("generation", fallback))
+    except (TypeError, ValueError, OverflowError):
+        value = float(fallback)
+    if not math.isfinite(value):
+        value = float(fallback)
+    return max(0, int(value))
+
+
+def _code_upgrade_events(run_dir: Path) -> list[dict[str, Any]]:
+    path = run_dir / "events.jsonl"
+    if not path.is_file():
+        return []
+    events = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict) or event.get("event") != "code_upgrade":
+            continue
+        try:
+            generation = int(event["generation"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        events.append({**event, "generation": generation})
+    return sorted(events, key=lambda event: event["generation"])
+
+
+def _fossil_era(record: dict[str, Any], generation: int,
+                upgrades: list[dict[str, Any]]) -> str:
+    explicit = record.get("code_version")
+    if explicit is not None and str(explicit).strip():
+        return f"code:{str(explicit).strip()}"
+    applicable = [event for event in upgrades if event["generation"] <= generation]
+    if applicable:
+        return f"code:{applicable[-1].get('to_version', 'unknown')}"
+    if upgrades:
+        return f"code:{upgrades[0].get('from_version', 'unknown')}"
+    return "code:unknown"
+
+
+def _phenotype_hash(phenotype: dict[str, Any], load_noise: float = 0.0) -> str:
+    strategy = _strategy_phenotype(phenotype)
+    canonical = json.dumps({"phenotype": strategy, "load_noise": float(load_noise)},
+                           sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _champion_candidate_pool(records: list[dict[str, Any]], run_dir: Path,
+                             limit: int = DEFAULT_CHAMPION_POOL_SIZE,
+                             generation_bin_size: int = CHAMPION_GENERATION_BIN_SIZE
+                             ) -> list[dict[str, Any]]:
+    """Build a bounded phenotype-unique pool without comparing scores across eras."""
+    if limit < 1 or limit > 40:
+        raise ValueError("champion pool size must be between 1 and 40")
+    if generation_bin_size < 1:
+        raise ValueError("generation bin size must be positive")
+    upgrades = _code_upgrade_events(run_dir)
+
+    # Fossils repeat while individuals remain champions. For a repeated policy,
+    # the latest scored row best represents the code and panel used now.
+    unique: dict[str, dict[str, Any]] = {}
+    for index, record in enumerate(records):
+        phenotype = _phenotype_from_record(record)
+        score = _shortlist_score(record)
+        if phenotype is None or score is None:
+            continue
+        try:
+            load_noise = float(record.get("load_noise", 0.0))
+            if not math.isfinite(load_noise) or not 0.0 <= load_noise <= 1.0:
+                continue
+            phenotype_hash = _phenotype_hash(phenotype, load_noise)
+            strategy = _strategy_phenotype(phenotype)
+            if set(strategy) != set(STRATEGY_GENES):
+                continue
+            if any(not math.isfinite(value) or not 0.0 <= value <= 1.0
+                   for value in strategy.values()):
+                continue
+        except (TypeError, ValueError, OverflowError):
+            continue
+        generation = _record_generation(record, index)
+        raw_id = record.get("id")
+        fossil_id = str(raw_id).strip() if raw_id is not None else ""
+        if not fossil_id:
+            fossil_id = f"fossil-{index}"
+        entry = {
+            "index": index, "id": fossil_id,
+            "record": record, "phenotype": strategy,
+            "phenotype_hash": phenotype_hash, "load_noise": load_noise,
+            "generation": generation,
+            "generation_bin": generation // generation_bin_size,
+            "era": _fossil_era(record, generation, upgrades),
+            "fitness_score": score[0], "fitness_score_source": score[1],
+            "hands": int(record.get("hands", 0)),
+        }
+        previous = unique.get(phenotype_hash)
+        if previous is None or (generation, index) > (previous["generation"], previous["index"]):
+            unique[phenotype_hash] = entry
+    if not unique:
+        return []
+
+    by_era: dict[str, list[dict[str, Any]]] = {}
+    by_era_bin: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for entry in unique.values():
+        by_era.setdefault(entry["era"], []).append(entry)
+        by_era_bin.setdefault((entry["era"], entry["generation_bin"]), []).append(entry)
+
+    def rank(entry: dict[str, Any]) -> tuple[float, int, int]:
+        return (entry["fitness_score"], entry["generation"], entry["index"])
+
+    latest_era_generation = {
+        era: max(entry["generation"] for entry in rows)
+        for era, rows in by_era.items()
+    }
+    per_era = max(1, limit // (2 * len(by_era)))
+    selected: dict[str, dict[str, Any]] = {}
+    reasons: dict[str, str] = {}
+    for era in sorted(by_era, key=lambda value: (latest_era_generation[value], value), reverse=True):
+        ranked = sorted(by_era[era], key=rank, reverse=True)
+        for entry in ranked[:per_era]:
+            selected[entry["phenotype_hash"]] = entry
+            reasons[entry["phenotype_hash"]] = "top within code era"
+            if len(selected) >= limit:
+                break
+        if len(selected) >= limit:
+            break
+
+    # Fill the remaining slots from the newest 25-generation strata first.
+    # Scores are compared only within the same code-era and generation bin.
+    strata = sorted(
+        by_era_bin.items(),
+        key=lambda item: (max(entry["generation"] for entry in item[1]), item[0][0]),
+        reverse=True,
+    )
+    max_rank = max((len(rows) for _key, rows in strata), default=0)
+    for rank_index in range(max_rank):
+        if len(selected) >= limit:
+            break
+        for _stratum, rows in strata:
+            ranked = sorted(rows, key=rank, reverse=True)
+            if rank_index >= len(ranked):
+                continue
+            entry = ranked[rank_index]
+            phenotype_hash = entry["phenotype_hash"]
+            if phenotype_hash in selected:
+                continue
+            selected[phenotype_hash] = entry
+            reasons[phenotype_hash] = "recent generation bin"
+            if len(selected) >= limit:
+                break
+        if len(selected) >= limit:
+            break
+
+    result = list(selected.values())
+    for entry in result:
+        entry["pool_reason"] = reasons[entry["phenotype_hash"]]
+        entry["generation_bin_start"] = entry["generation_bin"] * generation_bin_size
+    return sorted(result, key=lambda entry: (entry["generation"], entry["era"], entry["index"]))
 
 
 def _fossil_spec(record: dict[str, Any], index: int, provenance: str) -> dict[str, Any] | None:
@@ -518,65 +739,66 @@ def bench_main(argv: list[str] | None = None) -> int:
 
 def champion_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="evopoker champion",
-                                     description="Select and independently re-estimate a run champion")
+                                     description="Select a run champion with held-out validation and a fresh final estimate")
     parser.add_argument("--run", required=True, help="run directory containing fossils.jsonl")
     parser.add_argument("--shortlist", type=int, default=DEFAULT_CHAMPION_SHORTLIST,
-                        help=f"number of top-fitness fossils to benchmark (default: {DEFAULT_CHAMPION_SHORTLIST})")
+                        help=f"number of validation leaders to re-estimate (default: {DEFAULT_CHAMPION_SHORTLIST})")
+    parser.add_argument("--pool-size", type=int, default=DEFAULT_CHAMPION_POOL_SIZE,
+                        help=f"maximum era-stratified validation pool (default: {DEFAULT_CHAMPION_POOL_SIZE}, max 40)")
+    parser.add_argument("--generation-bin-size", type=int, default=CHAMPION_GENERATION_BIN_SIZE,
+                        help=f"generations per fitness stratum (default: {CHAMPION_GENERATION_BIN_SIZE})")
     parser.add_argument("--other-run", required=True, help="different run used for held-out fossil opponents")
+    parser.add_argument("--out", default=None,
+                        help="output directory for champion.json and champion.md (default: --run)")
     parser.add_argument("--allow-unverified-heldout", action="store_true",
                         help="allow unknown held-out provenance and label the report unverified")
-    parser.add_argument("--shortlist-deal-sets", type=int, default=None,
-                        help=f"shared deals per shortlist candidate (default: {CHAMPION_DEFAULT_DEAL_SETS}; "
+    parser.add_argument("--validation-deal-sets", "--shortlist-deal-sets",
+                        dest="validation_deal_sets", type=int, default=None,
+                        help=f"shared validation deals per candidate (default: {CHAMPION_DEFAULT_DEAL_SETS}; "
                              "six candidate hands per opponent group per deal set)")
     parser.add_argument("--final-deal-sets", type=int, default=None,
-                        help=f"shared deals for the final estimate (default: {CHAMPION_DEFAULT_DEAL_SETS})")
+                        help=f"shared deals for each finalist's fresh estimate (default: {CHAMPION_FINAL_DEFAULT_DEAL_SETS})")
+    parser.add_argument("--validation-session-hands", type=int,
+                        default=CHAMPION_VALIDATION_SESSION_HANDS,
+                        help="deal sets per independent validation session (default: 10)")
+    parser.add_argument("--final-session-hands", type=int,
+                        default=CHAMPION_FINAL_SESSION_HANDS,
+                        help="deal sets per independent final session (default: 15)")
     parser.add_argument("--deal-sets", type=int, default=None,
-                        help="legacy option: use the same deal budget for both stages")
+                        help="use the same deal budget for validation and final estimates")
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--founders-dir", default=str(Path(__file__).with_name("founders")))
     args = parser.parse_args(argv)
     try:
         if args.shortlist < 1:
             raise ValueError("--shortlist must be positive")
-        if args.deal_sets is not None and (args.shortlist_deal_sets is not None
+        if not 1 <= args.pool_size <= 40:
+            raise ValueError("--pool-size must be between 1 and 40")
+        if args.generation_bin_size < 1:
+            raise ValueError("--generation-bin-size must be positive")
+        if args.deal_sets is not None and (args.validation_deal_sets is not None
                                            or args.final_deal_sets is not None):
             raise ValueError("--deal-sets cannot be combined with stage-specific deal budgets")
-        shortlist_deals = (args.deal_sets if args.deal_sets is not None else
-                           CHAMPION_DEFAULT_DEAL_SETS if args.shortlist_deal_sets is None else
-                           args.shortlist_deal_sets)
+        validation_deals = (args.deal_sets if args.deal_sets is not None else
+                            CHAMPION_DEFAULT_DEAL_SETS if args.validation_deal_sets is None else
+                            args.validation_deal_sets)
         final_deals = (args.deal_sets if args.deal_sets is not None else
-                       CHAMPION_DEFAULT_DEAL_SETS if args.final_deal_sets is None else
+                       CHAMPION_FINAL_DEFAULT_DEAL_SETS if args.final_deal_sets is None else
                        args.final_deal_sets)
-        if shortlist_deals < 1 or final_deals < 1:
+        if validation_deals < 1 or final_deals < 1:
             raise ValueError("champion deal budgets must be positive")
+        if args.validation_session_hands < 1 or args.final_session_hands < 1:
+            raise ValueError("champion session hand counts must be positive")
         held_out_verified = _require_different_runs(
             args.run, args.other_run, allow_unverified=args.allow_unverified_heldout)
-        source = Path(args.run)
+        source = Path(args.run).expanduser().resolve()
+        if not source.is_dir():
+            raise ValueError("--run must identify a run directory")
         records = _fossil_records(source)
-        # A person may be recorded across generations. Keep the best qualifying
-        # stored fitness score per id before selecting the benchmark shortlist.
-        unique: dict[str, tuple[int, dict[str, Any], float, str]] = {}
-        for index, record in enumerate(records):
-            score = _shortlist_score(record)
-            if score is None:
-                continue
-            fitness, score_source = score
-            individual_id = str(record.get("id", f"row-{index}"))
-            previous = unique.get(individual_id)
-            if previous is None or fitness > previous[2]:
-                unique[individual_id] = (index, record, fitness, score_source)
-        ranked = sorted(unique.values(), key=lambda item: item[2], reverse=True)[:args.shortlist]
-        if not ranked:
+        pool = _champion_candidate_pool(records, source, args.pool_size,
+                                        args.generation_bin_size)
+        if not pool:
             raise ValueError(f"no fossil records with at least {MIN_SHORTLIST_HANDS} hands and a usable fitness score in {source}")
-        candidates = []
-        for index, record, fitness, score_source in ranked:
-            candidate = _fossil_spec(record, index, "candidate run")
-            if candidate is None:
-                continue
-            candidate["benchmark_group"] = None
-            candidates.append((fitness, score_source, record, candidate))
-        if not candidates:
-            raise ValueError("shortlisted fossils have no usable phenotypes")
         opponents = [{"kind": "baseline", "id": name, "name": name,
                       "benchmark_group": f"in-sample / baseline zoo / {name}"}
                      for name in BASELINE_NAMES]
@@ -590,71 +812,132 @@ def champion_main(argv: list[str] | None = None) -> int:
         opponents.extend(other_fossils)
         if not opponents:
             raise ValueError("no benchmark opponents found")
-        shortlist_rows = []
-        for fitness, score_source, record, candidate in candidates:
-            result = run_benchmark(candidate, opponents, shortlist_deals,
-                                   "shortlist-v1", args.workers)
-            shortlist_rows.append({"id": str(record.get("id", candidate["id"])),
-                                   "name": candidate["name"],
-                                   "fitness_score": fitness,
-                                   "fitness_score_source": score_source,
-                                   "hands": int(record.get("hands", 0)),
-                                   "multi_season_energy": float(record.get("multi_season_energy", 0.0)),
-                                   "benchmark": result,
-                                   "phenotype": candidate["phenotype"],
-                                   "load_noise": candidate["load_noise"]})
-        chosen = max(shortlist_rows, key=lambda row: float(row["benchmark"]["bb_per_100"]))
-        selected_candidate = {"kind": "genome", "id": chosen["id"], "name": chosen["name"],
-                              "phenotype": chosen["phenotype"], "load_noise": chosen["load_noise"]}
-        final_result = run_benchmark(selected_candidate, opponents, final_deals,
-                                     "final-v1", args.workers)
+        validation_rows = []
+        for entry in pool:
+            record = entry["record"]
+            candidate = {"kind": "genome", "id": f"fossil:{entry['id']}",
+                         "name": str(record.get("name") or entry["id"]),
+                         "phenotype": entry["phenotype"],
+                         "load_noise": entry["load_noise"]}
+            result = run_benchmark(candidate, opponents, validation_deals,
+                                   "shortlist-v1", args.workers,
+                                   session_hands=args.validation_session_hands)
+            validation_rows.append({
+                "id": entry["id"],
+                "name": candidate["name"],
+                "generation": entry["generation"], "generation_bin_start": entry["generation_bin_start"],
+                "era": entry["era"], "pool_reason": entry["pool_reason"],
+                "phenotype_hash": entry["phenotype_hash"],
+                "fitness_score": entry["fitness_score"],
+                "fitness_score_source": entry["fitness_score_source"],
+                "hands": entry["hands"],
+                "multi_season_energy": float(record.get("multi_season_energy", 0.0)),
+                "benchmark": result,
+                "phenotype": entry["phenotype"],
+                "load_noise": entry["load_noise"],
+            })
+        validation_rows.sort(key=lambda row: float(row["benchmark"]["bb_per_100"]), reverse=True)
+        for rank, row in enumerate(validation_rows, 1):
+            row["validation_rank"] = rank
+        chosen = validation_rows[0]
+        finalists = validation_rows[:min(args.shortlist, len(validation_rows))]
+        final_rows = []
+        for row in finalists:
+            selected_candidate = {"kind": "genome", "id": row["id"], "name": row["name"],
+                                  "phenotype": row["phenotype"], "load_noise": row["load_noise"]}
+            final_result = run_benchmark(selected_candidate, opponents, final_deals,
+                                         "final-v1", args.workers,
+                                         session_hands=args.final_session_hands)
+            final_rows.append({"id": row["id"], "name": row["name"],
+                               "validation_rank": row["validation_rank"],
+                               "benchmark": final_result})
+        final_champion = next(row for row in final_rows
+                              if row["validation_rank"] == chosen["validation_rank"])
+        output_dir = Path(args.out).expanduser().resolve() if args.out else source
+        output_dir.mkdir(parents=True, exist_ok=True)
         payload = {
             "run": str(source), "other_run": str(args.other_run),
             "held_out_provenance": "verified" if held_out_verified else "unverified",
             "held_out_fossils_used": len(other_fossils),
             "held_out_fossil_limit": MAX_HELD_OUT_FOSSILS,
-            "shortlist_deal_sets": shortlist_deals, "final_deal_sets": final_deals,
-            "shortlist_size": len(shortlist_rows), "shortlist_seed_domain": "shortlist-v1",
+            "pool_size": len(pool), "pool_limit": args.pool_size,
+            "validation_deal_sets": validation_deals, "validation_session_hands": args.validation_session_hands,
+            "final_deal_sets": final_deals, "final_session_hands": args.final_session_hands,
+            "shortlist_deal_sets": validation_deals,
+            "shortlist_size": len(validation_rows), "shortlist_seed_domain": "shortlist-v1",
             "final_seed_domain": "final-v1", "selected_id": chosen["id"],
             "selected_name": chosen["name"],
             "selected_fitness_score": chosen["fitness_score"],
             "selected_fitness_score_source": chosen["fitness_score_source"],
             "selected_multi_season_energy": chosen["multi_season_energy"],
-            "shortlist": shortlist_rows, "final_benchmark": final_result,
+            "selection_method": "highest paired bb/100 on shared validation deal seeds",
+            "pool": [{key: entry[key] for key in
+                      ("phenotype_hash", "id", "generation", "generation_bin_start", "era",
+                       "fitness_score", "fitness_score_source", "hands", "load_noise", "pool_reason")}
+                     | {"name": str(entry["record"].get("name") or entry["id"])}
+                     for entry in pool],
+            "validation_table": validation_rows,
+            "final_table": final_rows,
+            # Retain the old key for readers of prior champion reports.
+            "shortlist": validation_rows,
+            "final_benchmark": final_champion["benchmark"],
         }
-        json_path = source / "champion.json"
-        markdown_path = source / "champion.md"
+        json_path = output_dir / "champion.json"
+        markdown_path = output_dir / "champion.md"
         json_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        table = ["| Fossil | Stored fitness score | Hands | Shortlist bb/100 | 95% CI |",
-                 "|---|---:|---:|---:|---:|"]
-        for row in shortlist_rows:
+        pool_table = ["| Fossil | Generation | Code era | Bin start | Stored score | Pool reason |",
+                      "|---|---:|---|---:|---:|---|"]
+        for entry in pool:
+            record = entry["record"]
+            pool_table.append(
+                f"| {record.get('name') or entry['id']} (`{entry['id']}`) "
+                f"| {entry['generation']} | {entry['era']} | {entry['generation_bin_start']} "
+                f"| {entry['fitness_score']:.3f} ({entry['fitness_score_source']}) | {entry['pool_reason']} |"
+            )
+        validation_table = ["| Rank | Fossil | Era | Generation | Stored score | Validation bb/100 | 95% CI |",
+                            "|---:|---|---|---:|---:|---:|---:|"]
+        for row in validation_rows:
             metric = row["benchmark"]
             ci = "unavailable" if metric["ci95"] is None else f"±{metric['ci95']:.2f}"
-            table.append(f"| {row['name']} (`{row['id']}`) | {row['fitness_score']:.3f} "
-                         f"({row['fitness_score_source']}) | {row['hands']} | "
-                         f"{metric['bb_per_100']:.2f} | {ci} |")
-        final_ci = "unavailable" if final_result["ci95"] is None else f"±{final_result['ci95']:.2f}"
+            validation_table.append(
+                f"| {row['validation_rank']} | {row['name']} (`{row['id']}`) | {row['era']} "
+                f"| {row['generation']} | {row['fitness_score']:.3f} ({row['fitness_score_source']}) "
+                f"| {metric['bb_per_100']:.2f} | {ci} |"
+            )
+        final_table = ["| Validation rank | Finalist | Final bb/100 | 95% CI |",
+                       "|---:|---|---:|---:|"]
+        for row in final_rows:
+            metric = row["benchmark"]
+            ci = "unavailable" if metric["ci95"] is None else f"±{metric['ci95']:.2f}"
+            final_table.append(f"| {row['validation_rank']} | {row['name']} (`{row['id']}`) "
+                               f"| {metric['bb_per_100']:.2f} | {ci} |")
+        final_ci = "unavailable" if final_champion["benchmark"]["ci95"] is None else f"±{final_champion['benchmark']['ci95']:.2f}"
         markdown = ("# Poker champion benchmark\n\n"
-                    f"Selected **{chosen['name']}** (`{chosen['id']}`), with stored multi-season "
+                    f"Selected **{chosen['name']}** (`{chosen['id']}`) from validation, with stored multi-season "
                     f"energy {chosen['multi_season_energy']:.3f}; stored fitness score "
                     f"{chosen['fitness_score']:.3f} ({chosen['fitness_score_source']}).\n\n"
                     f"Held-out provenance: **{'verified' if held_out_verified else 'UNVERIFIED'}**.\n\n"
-                    "Candidates with at least 600 hands were shortlisted by stored fitness and benchmarked on "
-                    f"`shortlist-v1` with {shortlist_deals} deal sets. The selected candidate was re-estimated "
-                    f"on {final_deals} deal sets from the separate "
-                    "`final-v1` seed domain.\n\n"
-                    f"The held-out panel used {len(other_fossils)} fossils selected across run generations "
-                    f"(limit {MAX_HELD_OUT_FOSSILS}).\n\n"
-                    "## Shortlist\n\n" + "\n".join(table) + "\n\n"
+                    "Stored scores only stratify the bounded candidate pool. Validation compares every pool "
+                    "member on shared duplicate deal seeds against the same baseline, founder, and held-out "
+                    f"opponents. It uses {validation_deals} deal sets and {args.validation_session_hands} deals "
+                    f"per independent session in `shortlist-v1`; the top {len(final_rows)} proceed to a fresh "
+                    f"{final_deals}-deal estimate in `final-v1`. Final estimates do not change selection.\n\n"
+                    f"The held-out panel used {len(other_fossils)} fossils (limit {MAX_HELD_OUT_FOSSILS}).\n\n"
+                    "## Candidate pool\n\n" + "\n".join(pool_table) + "\n\n"
+                    "## Validation table\n\n" + "\n".join(validation_table) + "\n\n"
                     "## Final estimate\n\n"
-                    f"**{final_result['bb_per_100']:.2f} bb/100**, 95% CI {final_ci}; "
-                    f"{final_result['deals']} deal sets across {final_result['sessions']} sessions.\n\n"
-                    "## Final result by opponent group\n\n"
-                    "| Group | bb/100 | 95% CI | Win rate |\n|---|---:|---:|---:|\n")
-        for group, metric in final_result["by_opponent_group"].items():
-            ci = "unavailable" if metric["ci95"] is None else f"±{metric['ci95']:.2f}"
-            markdown += (f"| {group} | {metric['bb_per_100']:.2f} | {ci} | "
-                         f"{metric['win_rate']:.1%} |\n")
+                    f"Validation-selected champion: **{final_champion['benchmark']['bb_per_100']:.2f} bb/100**, "
+                    f"95% CI {final_ci}; {final_champion['benchmark']['deals']} deal sets across "
+                    f"{final_champion['benchmark']['sessions']} sessions.\n\n"
+                    "## Final table\n\n" + "\n".join(final_table) + "\n\n"
+                    "## Final results by opponent\n\n"
+                    "| Finalist | Opponent group | bb/100 | 95% CI | Win rate |\n"
+                    "|---|---|---:|---:|---:|\n")
+        for row in final_rows:
+            for group, metric in row["benchmark"]["by_opponent_group"].items():
+                ci = "unavailable" if metric["ci95"] is None else f"±{metric['ci95']:.2f}"
+                markdown += (f"| {row['name']} (`{row['id']}`) | {group} | "
+                             f"{metric['bb_per_100']:.2f} | {ci} | {metric['win_rate']:.1%} |\n")
         markdown_path.write_text(markdown, encoding="utf-8")
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
         parser.error(str(exc))

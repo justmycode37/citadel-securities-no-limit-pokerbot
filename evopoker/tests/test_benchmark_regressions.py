@@ -9,9 +9,13 @@ from unittest.mock import patch
 
 from evopoker.baselines import BASELINE_NAMES, REFERENCE_GENES
 from evopoker.benchmark import (BENCHMARK_TABLE_SIZE, CHAMPION_DEFAULT_DEAL_SETS,
+                                CHAMPION_FINAL_DEFAULT_DEAL_SETS,
+                                CHAMPION_FINAL_SESSION_HANDS,
+                                CHAMPION_VALIDATION_SESSION_HANDS,
                                 MIN_CI_SESSIONS, _run_session, _summary)
 from evopoker.poker_cli import (MAX_HELD_OUT_FOSSILS, _load_fossils,
-                                DEFAULT_CHAMPION_SHORTLIST, _load_founders,
+                                DEFAULT_CHAMPION_POOL_SIZE, DEFAULT_CHAMPION_SHORTLIST,
+                                _load_founders,
                                 _require_different_runs, _stratified_fossil_panel,
                                 bench_main, champion_main)
 
@@ -107,8 +111,10 @@ class BenchmarkRegressionTests(unittest.TestCase):
             (candidate_run / "fossils.jsonl").write_text(
                 json.dumps(candidate) + "\n", encoding="utf-8")
             for directory in (other_run, supplied_run):
+                supplied_records = ([{**row, "run_seed": 30} for row in records]
+                                    if directory == supplied_run else records)
                 (directory / "fossils.jsonl").write_text(
-                    "\n".join(json.dumps(row) for row in records) + "\n", encoding="utf-8")
+                    "\n".join(json.dumps(row) for row in supplied_records) + "\n", encoding="utf-8")
 
             seen_ids = []
 
@@ -146,8 +152,11 @@ class BenchmarkRegressionTests(unittest.TestCase):
             linked_same_seed = root / "linked-same-seed"
             linked_same_seed.symlink_to(same_seed_run, target_is_directory=True)
             for directory in (candidate_run, same_seed_run):
+                row = {"id": directory.name, "phenotype": dict(REFERENCE_GENES)}
+                if directory == same_seed_run:
+                    row["run_seed"] = 41
                 (directory / "fossils.jsonl").write_text(
-                    json.dumps({"id": directory.name, "phenotype": dict(REFERENCE_GENES)}) + "\n",
+                    json.dumps(row) + "\n",
                     encoding="utf-8")
 
             hard_link_run = root / "hard-link-run"
@@ -184,7 +193,9 @@ class BenchmarkRegressionTests(unittest.TestCase):
                 encoding="utf-8")
             positional_cases = (
                 (candidate_file, "--fossils must identify a different run"),
-                (positional_seed_run, "--fossils must have a different run seed"),
+                # A standalone candidate export cannot inherit the sibling
+                # run.json identity, so this comparison is unverified.
+                (positional_seed_run, "held-out provenance is unknown"),
             )
             for source, message in positional_cases:
                 error = io.StringIO()
@@ -530,7 +541,7 @@ class BenchmarkRegressionTests(unittest.TestCase):
 
             observed_groups = []
 
-            def fake_benchmark(_candidate, opponents, deals, domain, _workers):
+            def fake_benchmark(_candidate, opponents, deals, domain, _workers, **_kwargs):
                 observed_groups.extend(opponent.get("benchmark_group", "")
                                        for opponent in opponents)
                 return {"bb_per_100": 1.0, "ci95": None, "deals": deals,
@@ -579,8 +590,9 @@ class BenchmarkRegressionTests(unittest.TestCase):
 
             calls = []
 
-            def fake_benchmark(candidate_spec, opponents, deals, domain, workers):
-                calls.append((deals, domain, workers, len(opponents)))
+            def fake_benchmark(candidate_spec, opponents, deals, domain, workers,
+                               session_hands):
+                calls.append((deals, domain, workers, len(opponents), session_hands))
                 return {"bb_per_100": 1.0 if domain == "shortlist-v1" else 2.0,
                         "ci95": None, "deals": deals, "sessions": 1,
                         "by_opponent_group": {}}
@@ -602,7 +614,7 @@ class BenchmarkRegressionTests(unittest.TestCase):
             self.assertEqual(payload["shortlist_deal_sets"], 3)
             self.assertEqual(payload["final_deal_sets"], 5)
 
-    def test_champion_defaults_use_two_shortlist_entries_and_eight_sessions(self):
+    def test_champion_defaults_use_a_stratified_pool_and_three_finalists(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             candidate_run = root / "candidate"
@@ -615,7 +627,9 @@ class BenchmarkRegressionTests(unittest.TestCase):
             (other_run / "run.json").write_text(json.dumps({"seed": 2}), encoding="utf-8")
             candidates = [{"id": f"candidate-{index}", "generation": index,
                            "hands": 1000, "shrunk_score": float(index),
-                           "phenotype": dict(REFERENCE_GENES)} for index in range(12)]
+                           "phenotype": dict(REFERENCE_GENES,
+                                              pf_open_early=index / 12)}
+                          for index in range(12)]
             other = {"id": "held-out", "generation": 0,
                      "phenotype": dict(REFERENCE_GENES)}
             (candidate_run / "fossils.jsonl").write_text(
@@ -623,8 +637,9 @@ class BenchmarkRegressionTests(unittest.TestCase):
             (other_run / "fossils.jsonl").write_text(json.dumps(other) + "\n", encoding="utf-8")
             calls = []
 
-            def fake_benchmark(candidate_spec, opponents, deals, domain, workers):
-                calls.append((deals, domain, workers))
+            def fake_benchmark(candidate_spec, opponents, deals, domain, workers,
+                               session_hands):
+                calls.append((deals, domain, workers, session_hands))
                 return {"bb_per_100": 1.0, "ci95": None, "deals": deals,
                         "sessions": 1, "by_opponent_group": {}}
 
@@ -634,20 +649,34 @@ class BenchmarkRegressionTests(unittest.TestCase):
                     "--run", str(candidate_run), "--other-run", str(other_run),
                     "--founders-dir", str(founders),
                 ]), 0)
-            self.assertEqual(calls, [
-                (CHAMPION_DEFAULT_DEAL_SETS, "shortlist-v1", 2),
-                (CHAMPION_DEFAULT_DEAL_SETS, "shortlist-v1", 2),
-                (CHAMPION_DEFAULT_DEAL_SETS, "final-v1", 2),
-            ])
+            self.assertEqual(len(calls), 12 + DEFAULT_CHAMPION_SHORTLIST)
+            self.assertEqual(calls[:12], [
+                (CHAMPION_DEFAULT_DEAL_SETS, "shortlist-v1", 2,
+                 CHAMPION_VALIDATION_SESSION_HANDS)
+            ] * 12)
+            self.assertEqual(calls[12:], [
+                (CHAMPION_FINAL_DEFAULT_DEAL_SETS, "final-v1", 2,
+                 CHAMPION_FINAL_SESSION_HANDS)
+            ] * DEFAULT_CHAMPION_SHORTLIST)
+            payload = json.loads((candidate_run / "champion.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["pool_size"], 12)
+            self.assertEqual(len(payload["validation_table"]), 12)
+            self.assertEqual(len(payload["final_table"]), DEFAULT_CHAMPION_SHORTLIST)
 
     def test_champion_default_budget_fits_one_hour_at_stated_throughput(self):
         founder_count = len(_load_founders(Path(__file__).parents[1] / "founders"))
         opponent_groups = len(BASELINE_NAMES) + founder_count + MAX_HELD_OUT_FOSSILS
-        candidate_count = DEFAULT_CHAMPION_SHORTLIST + 1  # shortlist plus final estimate
-        hand_calls = (CHAMPION_DEFAULT_DEAL_SETS * BENCHMARK_TABLE_SIZE
-                      * opponent_groups * candidate_count)
-        self.assertLess(hand_calls / 250, 60 * 60)
-        self.assertGreaterEqual(CHAMPION_DEFAULT_DEAL_SETS // 50, MIN_CI_SESSIONS)
+        validation_calls = (DEFAULT_CHAMPION_POOL_SIZE * CHAMPION_DEFAULT_DEAL_SETS
+                            * BENCHMARK_TABLE_SIZE * opponent_groups)
+        final_calls = (DEFAULT_CHAMPION_SHORTLIST * CHAMPION_FINAL_DEFAULT_DEAL_SETS
+                       * BENCHMARK_TABLE_SIZE * opponent_groups)
+        total_seconds = (validation_calls + final_calls) / 250
+        self.assertLess(total_seconds, 90 * 60)
+        self.assertGreater(total_seconds, 60 * 60)
+        self.assertGreaterEqual(CHAMPION_DEFAULT_DEAL_SETS // CHAMPION_VALIDATION_SESSION_HANDS,
+                                MIN_CI_SESSIONS)
+        self.assertGreaterEqual(CHAMPION_FINAL_DEFAULT_DEAL_SETS // CHAMPION_FINAL_SESSION_HANDS,
+                                MIN_CI_SESSIONS)
 
 
 if __name__ == "__main__":

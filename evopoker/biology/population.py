@@ -45,13 +45,14 @@ def shrunk_paired_bb_per_100(
     noise_sd_history: list[float], prior_variance: float = 1000.0,
     fallback_noise_sd_per_200_hands: float = 65.0,
 ) -> float:
-    """Shrink duplicate-match scores using their paired-seed noise estimate.
+    """Shrink centered duplicate-match scores using residual variance.
 
-    ``score_history`` contains one bb/100 rate per season.  The noise estimate
-    for each season is the empirical standard deviation of paired residuals,
-    scaled to 200 hands.  Since each season can have a different estimate, the
-    variance of the pooled rate is accumulated with the corresponding hand
-    weights instead of reusing the ecology component's noise floor.
+    ``score_history`` contains one candidate-minus-deme-mean bb/100 rate per
+    season; the shared absolute panel offset is excluded before this function
+    is called. The noise estimate for each season is the empirical standard
+    deviation of paired residuals, scaled to 200 hands. Since each season can
+    have a different estimate, pooled-rate variance uses corresponding hand
+    weights instead of the ecology component's noise floor.
     """
     fallback_noise = max(0.0, float(fallback_noise_sd_per_200_hands))
     observations = []

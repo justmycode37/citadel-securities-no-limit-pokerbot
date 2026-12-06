@@ -285,8 +285,43 @@ class BiologyReviewFixTests(unittest.TestCase):
         )
         gradients = metrics["standardized_selection_gradients"]
         self.assertEqual(gradients["pooled_deme_count"], 1)
-        self.assertAlmostEqual(gradients["poker_score"], -1.0)
-        self.assertAlmostEqual(gradients["fecundity"], -1.0)
+        self.assertIsNone(gradients["poker_score"])
+        self.assertIsNone(gradients["fecundity"])
+        self.assertIsNone(gradients["selfing"])
+        self.assertIsNone(gradients["age"])
+        self.assertTrue(metrics["standardized_selection_gradient_diagnostics"]["rank_deficient"])
+
+    def test_rank_deficient_gradients_keep_estimable_partial_coefficient(self):
+        rng = random.Random(2411)
+        scores = [0.0, 0.0, 1.0, 1.0, 2.0]
+        parent_snapshot = [
+            {"individual": identifier, "deme": 0, "species": "sp00000000",
+             "poker_score": score, "fecundity": score, "selfing": 0.5,
+             "age": float(index + 1)}
+            for index, (identifier, score) in enumerate(zip("abcde", scores))
+        ]
+        # Poker score and fecundity are perfectly collinear, while the realized
+        # gamete response makes age's partial coefficient differ from its marginal differential.
+        pairs = [("a", "c"), ("b", "c"), ("c", "d"), ("c", "e"), ("e", "e")]
+        children = [
+            Individual(f"rank-child-{index}", random_genome(rng, 0), parents=parents)
+            for index, parents in enumerate(pairs)
+        ]
+
+        metrics = _reproduction_metrics(parent_snapshot, children)
+
+        gradients = metrics["standardized_selection_gradients"]
+        self.assertIsNone(gradients["poker_score"])
+        self.assertIsNone(gradients["fecundity"])
+        self.assertIsNone(gradients["selfing"])
+        self.assertIsNotNone(gradients["age"])
+        self.assertAlmostEqual(gradients["age"], -0.8956685895029605)
+        self.assertNotAlmostEqual(
+            gradients["age"], metrics["standardized_selection_differentials"]["age"],
+        )
+        diagnostics = metrics["standardized_selection_gradient_diagnostics"]
+        self.assertTrue(diagnostics["rank_deficient"])
+        self.assertEqual(diagnostics["unidentifiable_predictors"], ["poker_score", "fecundity", "selfing"])
 
     def test_resume_uses_checkpoint_when_run_metadata_has_uncommitted_mutable_settings(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -16,10 +16,15 @@ BENCHMARK_TABLE_SIZE = 6
 SESSION_HANDS = 50
 MIN_CI_SESSIONS = 8
 DEFAULT_DEAL_SETS = 40 * SESSION_HANDS
-# Eight 50-deal sessions are enough for session-level CIs. With two shortlisted
-# candidates plus final, 91 groups (7 baselines + 72 founders + 12 fossils), it
-# is ~44 minutes at 250 table hands/second across two workers.
-CHAMPION_DEFAULT_DEAL_SETS = 400
+# Eight validation sessions of 10 deal sets and eight final sessions of 15
+# deal sets provide session-level CIs without making a 24-candidate champion
+# validation prohibitively long. At 91 opponent groups, six rotated seats,
+# 250 table hands/second across two workers, 80 validation sets for 24
+# candidates plus 120 final sets for three finalists take about 84 minutes.
+CHAMPION_DEFAULT_DEAL_SETS = 80
+CHAMPION_FINAL_DEFAULT_DEAL_SETS = 120
+CHAMPION_VALIDATION_SESSION_HANDS = 10
+CHAMPION_FINAL_SESSION_HANDS = 15
 MAX_WORKERS = 2
 
 
@@ -131,7 +136,8 @@ def _summary(values: list[float] | list[tuple[float, int]], deals: int) -> dict[
 
 
 def run_benchmark(candidate: dict, opponents: list[dict], n_deal_sets: int,
-                  seed_domain: str, workers: int = 1) -> dict[str, Any]:
+                  seed_domain: str, workers: int = 1,
+                  session_hands: int = SESSION_HANDS) -> dict[str, Any]:
     """Measure a candidate against each group on shared deal seeds.
 
     Each session lasts up to 50 deal sets. Six persistent duplicate lanes put
@@ -144,6 +150,8 @@ def run_benchmark(candidate: dict, opponents: list[dict], n_deal_sets: int,
         raise ValueError("n_deal_sets must be non-negative")
     if workers < 1:
         raise ValueError("workers must be at least one")
+    if session_hands < 1:
+        raise ValueError("session_hands must be at least one")
     workers = min(workers, MAX_WORKERS)
     if not isinstance(seed_domain, str) or not seed_domain:
         raise ValueError("seed_domain must be a non-empty string")
@@ -155,9 +163,9 @@ def run_benchmark(candidate: dict, opponents: list[dict], n_deal_sets: int,
             raise ValueError(f"invalid opponent SeatSpec: {opponent!r}")
         grouped.setdefault(_group_name(opponent), opponent)
     group_rows = sorted(grouped.items())
-    tasks = [(candidate, group_rows, start, min(SESSION_HANDS, n_deal_sets - start),
+    tasks = [(candidate, group_rows, start, min(session_hands, n_deal_sets - start),
               seed_domain, 100.0)
-             for start in range(0, n_deal_sets, SESSION_HANDS)]
+             for start in range(0, n_deal_sets, session_hands)]
     if workers > 1 and len(tasks) > 1:
         with ProcessPoolExecutor(max_workers=workers) as pool:
             session_rows = list(pool.map(_run_session, tasks))
@@ -186,7 +194,7 @@ def run_benchmark(candidate: dict, opponents: list[dict], n_deal_sets: int,
         "seed_domain": seed_domain,
         "workers": workers,
         "table_size": BENCHMARK_TABLE_SIZE,
-        "session_hands": SESSION_HANDS,
+        "session_hands": session_hands,
         "sessions": len(session_rows),
         "by_opponent_group": by_group,
     }

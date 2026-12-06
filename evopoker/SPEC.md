@@ -24,6 +24,15 @@ Gene list and meaning: `evopoker/genome_spec.json` (all genes in [0,1], ordered 
 - **Diploid.** Each individual carries two homologous copies of every chromosome. Each allele = value in
   [0,1] plus a dominance score in [0,1]. Expressed value = dominance-weighted mean of the two alleles
   (codominance when equal; a highly dominant allele masks a recessive one).
+- **Founder origin and kinship.** Lineage records distinguish copied founder templates from fresh random
+  genome draws. Template copies share the template's self-kinship, `0.5 * (1 + F)`; the homozygous founder
+  templates have `F = 1` and self-kinship `1.0`, while an outbred random-fallback template has `F = 0` and
+  self-kinship `0.5`. Members seeded from a random-fallback template draw fresh genomes and are unrelated
+  to its fixed template genotype. Founder-template rows remain as kinship anchors after the original copies
+  die, so later template immigrants retain their relationships to living descendants. Legacy checkpoints
+  rebuild kinship by replaying the full recorded lineage from generation 0, including deceased template copies.
+  Older generation-zero random-fallback records did not retain genomes, so they are conservatively treated as
+  fresh draws; current records explicitly distinguish fixed fallback-template clones from fresh draws.
 - **Genetic load.** Each individual also carries `LOAD_LOCI` (default 24) biallelic load loci, wild type or
   deleterious-recessive. Each homozygous deleterious locus adds a fixed amount of decision noise / leaks
   (e.g. random misclicks). This gives real inbreeding depression and purging after bottlenecks.
@@ -61,31 +70,38 @@ Gene list and meaning: `evopoker/genome_spec.json` (all genes in [0,1], ordered 
   fecundity still produces more contributions per season and shorter lives. Configurations that change survival
   can choose a different `fecundity_strength`.
 - **Fitness = paired duplicate poker plus deme ecology.** Each generation ("season") adults use a configurable
-  share of their planned hands (default 50%) for duplicate tables against a frozen training panel: the full
-  baseline zoo, LLM founders, and a sampled set of the run's own fossils. Fossils must be at least 25
-  generations old; the fossil sample refreshes every 25 generations and the current panel is stored in the
-  checkpoint. For a given deme and season, every adult receives the same deterministic deal seeds, with the
-  candidate rotated through every table seat. Duplicate outcomes therefore compare candidates on matched
-  cards. The remaining hands use random within-deme tables with occasional visitors and baseline bots, which
-  preserve frequency-dependent Red Queen dynamics. `hands_per_table`, `tables_per_individual_per_season`,
-  and `duplicate_hand_fraction` are configurable; total planned hands per adult stay approximately constant.
-  The duplicate component uses an empirical-Bayes estimate with its own noise level, measured from paired
-  seed residuals after removing candidate and seat effects. Fitness combines the duplicate and within-deme
-  shrunk scores using `duplicate_fitness_weight` and `within_deme_fitness_weight`, then applies the
-  exponential transform using `fitness_transform_scale_bb_per_100` (default 50 bb/100) rather than a
-  deme-specific z-score. Metrics record the per-deme components, paired-score spread, and paired-noise estimate.
-  Fossils rank by multi-season duplicate score when one is available, falling back to the within-deme score.
+  share of their planned hands (default 50%) for duplicate tables against a frozen training panel: the baseline
+  zoo, LLM founders, and a sampled set of the run's own fossils. Fossils must be at least 25 generations old;
+  the fossil sample refreshes every 25 generations, is deduplicated by genome hash, and the panel is stored in
+  the checkpoint. At six-max, each five-opponent lineup contains one baseline, three founders, and one fossil
+  when all groups have enough distinct seats. Category counts do not repeat a panel ID within a lineup when
+  enough seats exist; heads-up and three-max tables rotate category assignments across seats, demes, and
+  generations so all available groups are sampled. The subset rotates by generation through each group. For a given deme and
+  season, every adult receives identical lineups, deterministic deal seeds, and candidate seat rotations.
+  Metrics record the panel roster ID and the panel seat IDs actually played in each deme. The remaining hands
+  use random within-deme tables with occasional visitors and baseline bots, preserving frequency-dependent
+  Red Queen dynamics. `hands_per_table`, `tables_per_individual_per_season`, and `duplicate_hand_fraction` are
+  configurable; total planned hands per adult stay approximately constant. Before shrinking, each duplicate
+  score is centered by subtracting the mean absolute panel score for the same deme and season. The centered
+  score uses empirical-Bayes shrinkage with residual variance measured after removing candidate and seat
+  effects. The uncentered panel-level mean is retained only as a diagnostic and never contributes to fitness.
+  Fitness combines the centered duplicate and within-deme shrunk scores using `duplicate_fitness_weight` and
+  `within_deme_fitness_weight`, then applies the exponential transform using
+  `fitness_transform_scale_bb_per_100` (default 50 bb/100). Fossils rank by their multi-season average centered
+  duplicate score when available, falling back to the within-deme score.
 - **Juveniles.** Newborns that have not played are protected for a season, but cannot breed or undergo
   fitness-based survival selection. This protection ends after their first season; stranded adults with no
   table exposure then face normal mortality. Parent selection draws only from individuals with play history.
 - **Survival and reproduction are stochastic**: survival probability and number of offspring depend on
   energy, but sampling is random (Wright–Fisher / Moran style). Small populations therefore drift.
   Finite K + stochastic sampling = genetic drift is real, not faked.
-- **Selection strength** is a config value (uncertainty-shrunk absolute score -> fixed-scale fitness
+- **Selection strength** is a config value (uncertainty-shrunk score -> fixed-scale fitness
   transform), so drift-vs-selection balance is tunable and measurable. Each generation records covariance
   of realized gamete contributions with poker score, fecundity, selfing, and age, plus selection gradients
   regressed on within-deme z-scores and pooled across demes. Selfed offspring contribute two gametes to these
-  counts. The records also include offspring counts and the realized selfed-offspring fraction.
+  counts. The records also include offspring counts and the realized selfed-offspring fraction. Rank-deficient
+  joint gradients retain estimable coefficients and report unidentifiable coefficients as null; marginal
+  differentials remain separately labeled.
 - **Exposure accounting.** Records include baseline-bot net bb, per-exposure participation and bb/100,
   home-deme net energy, and visitor net energy grouped by the visitors' home demes.
 
@@ -93,7 +109,8 @@ Gene list and meaning: `evopoker/genome_spec.json` (all genes in [0,1], ordered 
 
 1. **Bottleneck (Flaschenhalseffekt):** a deme crashes to a few random survivors (non-selective), then
    regrows. Loss of heterozygosity is logged.
-2. **Founder effect:** a handful of individuals colonize a new empty deme (or a deme wiped out).
+2. **Founder effect:** a handful of individuals colonize a new empty deme (or a deme wiped out). Lineage
+   records identify whether each founder genome was copied from a template or freshly drawn at random.
 3. **Mass extinction (selective):** kills a phenotype class (e.g. all very loose or very passive players), or
    everyone below an energy quantile.
 4. **Meteor / catastrophe (non-selective):** random fraction of the whole population dies.
@@ -124,7 +141,9 @@ they are reported only after at least 15 generations of history and use smoothed
 measure recent pedigree inbreeding from per-individual F values stored at birth, with sample counts and coverage.
 Birth mode distinguishes sexual, selfed, clone, immigrant, and founder records; clones inherit source F and
 selfing uses `F = 0.5(1 + F_parent)`. This keeps pedigree measurement O(N) per generation even when ancestors
-have left the population. Also measure genetic load,
+have left the population. Founder-origin metadata records template copies separately from fresh random draws;
+legacy matrix upgrades replay the full available lineage from generation 0, including deceased founder copies,
+and preserve template anchor rows for later immigrants. Also measure genetic load,
 F_IS from within-individual versus within-deme allele distances, mean evolved mutation rate, ancestry
 fractions by founder author, events, and champions. Phylogeny: every individual has an id, parents, birth
 generation, deme, ancestry fractions, and a stable species label allocated from a checkpointed monotonic
@@ -132,6 +151,8 @@ counter; write to `lineage.jsonl`. Species births and extinctions are event reco
 the lineage measure; the `founder` field is only a seed-source tag. Migration metrics distinguish proposals
 from realized moves; `migration_count` means successful transfers. Energy records separate home-deme,
 visitor, and cross-deme-table exposure and include baseline-bot net bb.
+Every metrics row also records the effective fitness inputs used that season, policy code version, training-panel
+roster ID, and the panel seat IDs actually played by each deme. Fossil rows carry the same settings and panel ID.
 
 ## 6. Champions, fossil record and the benchmark
 
@@ -217,6 +238,9 @@ values). `load_noise` in [0,1] = extra decision noise from genetic load.
 - Runs are durable: checkpoint the full population state every generation (atomic write), append metrics
   and events to JSONL, and fsync the parent directory after atomic replacements. `resume` continues from the
   last checkpoint and never duplicates a generation. The checkpoint is authoritative for mutable settings
-  such as generation limits and workers; a missing or malformed `run.json` is regenerated from a validated
-  checkpoint, while conflicting run identity is rejected.
+  such as generation limits and workers. Metrics and fossil records persist the effective fitness settings,
+  policy code version, and training panel ID; `run.json` records the effective fitness settings alongside the
+  user config. A missing or malformed `run.json` is regenerated from a validated checkpoint after resolving a
+  stable run ID recovered from the checkpoint, metadata, or committed fossil prefix, while conflicting run
+  identity and unsupported future model versions are rejected before output truncation.
 - Long runs are launched detached (`nohup`), never in a foreground agent turn.
