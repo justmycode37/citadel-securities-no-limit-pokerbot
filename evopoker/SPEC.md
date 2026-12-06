@@ -1,7 +1,8 @@
 # evopoker — evolutionary poker playground (spec v1)
 
-A from-scratch package. It must not import anything from `pokerbot/`. Python >= 3.11, **stdlib only**
-(no numpy), so it runs in CI as-is. Tests live in `evopoker/tests/` and run with
+A from-scratch package. Python >= 3.11, **stdlib only** (no numpy), so it runs in CI as-is. The
+champion-only saved-bot adapter lazily loads the repository's independent policy for evaluation; the
+simulation and training paths do not depend on it. Tests live in `evopoker/tests/` and run with
 `python -m unittest discover -s evopoker/tests -t .`.
 
 Goal: grow a strong 6-max No-Limit Hold'em bot by simulating evolution as faithfully to real biology as
@@ -193,6 +194,26 @@ finite-sample expectation of r-squared; mean |r| remains a descriptive statistic
   Report bb/100 with a 95% CI, per-opponent breakdown, and win rate of matches. Fixed held-out seed domain.
 - The "best bot" = the fossil with the best benchmark score among a shortlist chosen by evolution fitness
   only (shortlist chosen before benchmarking to avoid selecting on the test).
+- **Two-run champion playoff** (`python -m evopoker champion --runs RUN_A RUN_B --out DIR`) screens both
+  fossil pools on the panel selected by `--rank-panel`, then ranks stage-two finalists and rechecks the winner
+  on fresh deals. `common` screens on common baseline/founder groups, `unseen` screens on unseen groups, and
+  `both` screens on both. The selected panel also ranks stage-two finalists and stage three.
+  Opponent groups receive equal weight by default. For ranking only, each unseen group's bb/100 contribution
+  is clipped to ±500 before averaging; the report retains its raw value and includes each unseen group's
+  session-level standard error. The `both` score is the equal-weight mean of the common group mean and the
+  clipped unseen group mean.
+  The fixed unseen panel contains four champion-only hand-coded families (`limp-first`,
+  `short-stack-pushfold`, `multiway-fit-or-fold`, and `position-weighted-pressure`), the independent saved
+  Ivey-transfer bot, and mixed lineups; each group is evaluated at 100bb and 40bb. Custom families are not
+  registered in the training baseline zoo. Their deterministic seeds use the versioned
+  `evopoker-unseen-policy-v1` domain. `champion.json` and `champion.md` record panel provenance, identity
+  disjointness from readable training sources, and `provenance_complete`; incomplete provenance includes
+  reasons for unreadable run metadata or founder pools.
+  They also compare fixed-probe VPIP, PFR, and open-limp fingerprints for each unseen group with each training
+  baseline at the matching stack depth, reporting each group's nearest baseline and Euclidean distance.
+  Stage two reports exploratory paired session-level gaps to up to the next three finalists. These use the same deals that selected the
+  leader, are optimistic, and are not an independent confirmation; their 95% intervals use Student-t critical
+  values.
 
 ## 7. Founders
 

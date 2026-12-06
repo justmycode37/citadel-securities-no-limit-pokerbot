@@ -23,8 +23,9 @@ CHAMPION_FINAL_DEFAULT_DEAL_SETS = 120
 CHAMPION_VALIDATION_SESSION_HANDS = 10
 CHAMPION_FINAL_SESSION_HANDS = 15
 # Two-run playoff defaults. With 24 candidates per run, 8 advancing, 80
-# common baseline/founder opponents, and 12 held-out fossils, these budgets
-# run about 1.21M table hands (about 81 minutes at 250 hands/second).
+# common baseline/founder groups, 12 unseen groups, and 12 held-out fossils,
+# both ranking panels in stage one bring the default to about 1.39M table hands
+# (about 93 minutes at 250 hands/s).
 CHAMPION_PLAYOFF_POOL_SIZE = 24
 CHAMPION_PLAYOFF_FINALISTS = 8
 CHAMPION_PLAYOFF_STAGE1_DEAL_SETS = 24
@@ -71,18 +72,54 @@ def _make_lane(candidate: dict[str, Any], opponent: dict[str, Any], candidate_se
     return policies, [_new_raw() for _ in policies]
 
 
+def _make_lineup_lane(candidate: dict[str, Any], lineup: list[dict[str, Any]],
+                      candidate_seat: int):
+    return {
+        "candidate_policy": _as_policy(candidate, f"seat-{candidate_seat}"),
+        "candidate_raw": _new_raw(),
+        "opponent_policies": [
+            _as_policy(spec, f"lineup-{index}-candidate-seat-{candidate_seat}")
+            for index, spec in enumerate(lineup)
+        ],
+        "opponent_raw": [_new_raw() for _ in lineup],
+    }
+
+
 def _run_session(args: tuple[dict, list[tuple[str, dict]], int, int, str, float]) -> dict[str, Any]:
     candidate, opponent_groups, start_deal, deal_count, seed_domain, stack_bb = args
-    states = {group: [_make_lane(candidate, opponent, seat)
-                      for seat in range(BENCHMARK_TABLE_SIZE)]
-              for group, opponent in opponent_groups}
+    states = {}
+    for group, opponent in opponent_groups:
+        if opponent.get("kind") == "lineup":
+            states[group] = [_make_lineup_lane(candidate, opponent["opponents"], seat)
+                             for seat in range(BENCHMARK_TABLE_SIZE)]
+        else:
+            states[group] = [_make_lane(candidate, opponent, seat)
+                             for seat in range(BENCHMARK_TABLE_SIZE)]
     deal_values: list[dict[str, float]] = []
     for deal_index in range(start_deal, start_deal + deal_count):
         seed = _seed_for_domain(seed_domain, deal_index)
         deal_groups: dict[str, float] = {}
-        for group, _opponent in opponent_groups:
+        for group, opponent in opponent_groups:
+            group_stack_bb = float(opponent.get("stack_bb", stack_bb))
             rotated_values = []
-            for candidate_seat, (policies, raw) in enumerate(states[group]):
+            for candidate_seat, lane_state in enumerate(states[group]):
+                ids = [f"seat-{seat}" for seat in range(BENCHMARK_TABLE_SIZE)]
+                if opponent.get("kind") == "lineup":
+                    policies = [None] * BENCHMARK_TABLE_SIZE
+                    raw = [None] * BENCHMARK_TABLE_SIZE
+                    policies[candidate_seat] = lane_state["candidate_policy"]
+                    raw[candidate_seat] = lane_state["candidate_raw"]
+                    ids[candidate_seat] = f"seat-{candidate_seat}"
+                    lineup_size = len(lane_state["opponent_policies"])
+                    rotation = deal_index % lineup_size
+                    for offset in range(lineup_size):
+                        lineup_member = (rotation + offset) % lineup_size
+                        seat = (candidate_seat + 1 + offset) % BENCHMARK_TABLE_SIZE
+                        policies[seat] = lane_state["opponent_policies"][lineup_member]
+                        raw[seat] = lane_state["opponent_raw"][lineup_member]
+                        ids[seat] = f"{group}/member-{lineup_member}"
+                else:
+                    policies, raw = lane_state
                 if any(int(row["hands"]) for row in raw):
                     prior = [_summarize(row, int(row["hands"])) for row in raw]
                 else:
@@ -91,12 +128,11 @@ def _run_session(args: tuple[dict, list[tuple[str, dict]], int, int, str, float]
                              for _ in raw]
                 for seat, policy in enumerate(policies):
                     if hasattr(policy, "set_opponent_stats"):
-                        policy.set_opponent_stats({f"seat-{other}": prior[other]
+                        policy.set_opponent_stats({ids[other]: prior[other]
                                                    for other in range(BENCHMARK_TABLE_SIZE)
                                                    if other != seat})
-                ids = [f"seat-{seat}" for seat in range(BENCHMARK_TABLE_SIZE)]
                 net, stats = play_hand(
-                    policies, ids, stack_bb=stack_bb,
+                    policies, ids, stack_bb=group_stack_bb,
                     button=deal_index % BENCHMARK_TABLE_SIZE, seed=seed,
                 )
                 for seat in range(BENCHMARK_TABLE_SIZE):
@@ -168,7 +204,16 @@ def run_benchmark(candidate: dict, opponents: list[dict], n_deal_sets: int,
         opponents = [{"kind": "baseline", "id": name, "name": name} for name in BASELINE_NAMES]
     grouped: dict[str, dict] = {}
     for opponent in opponents:
-        if opponent.get("kind") not in {"genome", "baseline"}:
+        if opponent.get("kind") == "lineup":
+            members = opponent.get("opponents")
+            if (not isinstance(members, list)
+                    or len(members) != BENCHMARK_TABLE_SIZE - 1
+                    or any(not isinstance(member, dict)
+                           or member.get("kind") not in {
+                               "genome", "baseline", "unseen", "saved_bot"}
+                           for member in members)):
+                raise ValueError(f"invalid opponent lineup SeatSpec: {opponent!r}")
+        elif opponent.get("kind") not in {"genome", "baseline", "unseen", "saved_bot"}:
             raise ValueError(f"invalid opponent SeatSpec: {opponent!r}")
         grouped.setdefault(_group_name(opponent), opponent)
     group_rows = sorted(grouped.items())
@@ -182,6 +227,7 @@ def run_benchmark(candidate: dict, opponents: list[dict], n_deal_sets: int,
         session_rows = [_run_session(task) for task in tasks]
     by_group_values: dict[str, list[tuple[float, int]]] = defaultdict(list)
     overall: list[tuple[float, int]] = []
+    session_results = []
     for row in session_rows:
         group_session_values: dict[str, list[float]] = defaultdict(list)
         for groups in row["deal_values"]:
@@ -193,6 +239,13 @@ def run_benchmark(candidate: dict, opponents: list[dict], n_deal_sets: int,
                 session_mean = sum(values) / len(values)
                 by_group_values[group].append((session_mean, len(values)))
                 session_means[group] = session_mean
+        session_results.append({
+            "start_deal": row["start_deal"],
+            "deal_count": row["deal_count"],
+            "by_opponent_group": {
+                group: value * 100.0 for group, value in sorted(session_means.items())
+            },
+        })
         if session_means:
             overall.append((sum(session_means.values()) / len(session_means),
                             len(row["deal_values"])))
@@ -206,6 +259,7 @@ def run_benchmark(candidate: dict, opponents: list[dict], n_deal_sets: int,
         "session_hands": session_hands,
         "sessions": len(session_rows),
         "by_opponent_group": by_group,
+        "session_results": session_results,
     }
 
 

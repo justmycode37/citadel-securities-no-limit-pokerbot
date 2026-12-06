@@ -46,6 +46,12 @@ def _build_policy(seat: SeatSpec):
         return GenomePolicy(seat.get("phenotype"), float(seat.get("load_noise", 0.0)))
     if kind == "baseline":
         return make_baseline(str(seat.get("name", "")))
+    if kind == "unseen":
+        from .unseen import UnseenPolicy
+        return UnseenPolicy(str(seat.get("family", "")), int(seat.get("policy_seed", 0)))
+    if kind == "saved_bot":
+        from .saved_bot_adapter import SavedBotPolicy
+        return SavedBotPolicy()
     raise ValueError(f"unknown seat kind {kind!r}")
 
 
