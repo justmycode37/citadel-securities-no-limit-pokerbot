@@ -15,7 +15,7 @@
         {"name": "pf_3bet_value", "at_0": "3-bet for value with top 1% only", "at_1": "3-bet for value with top 20%"},
         {"name": "pf_3bet_bluff", "at_0": "never 3-bet bluff", "at_1": "3-bet bluff with 60% of hands just outside the calling range"},
         {"name": "pf_4bet_jam", "at_0": "4-bet/jam only AA", "at_1": "4-bet/jam with top 15%"},
-        {"name": "pf_limp", "at_0": "never open-limp", "at_1": "open-limp instead of raising 80% of the time"},
+        {"name": "pf_limp", "at_0": "never open-limp first in", "at_1": "open-limp instead of raising 80% of the time when first in; overlimps use pf_call_vs_raise, while small-blind completions use pf_bb_defend"},
         {"name": "pf_open_size", "at_0": "open to 2.0bb", "at_1": "open to 5.0bb"},
         {"name": "pf_3bet_size", "at_0": "3-bet to 2.5x the raise", "at_1": "3-bet to 5x the raise"},
         {"name": "pf_short_jam", "at_0": "with <=15bb effective, jam only top 5%", "at_1": "with <=15bb effective, jam 70%"}

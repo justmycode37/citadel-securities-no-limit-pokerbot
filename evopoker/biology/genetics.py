@@ -151,9 +151,36 @@ def expressed_genes(genome: dict[str, Any], names: tuple[str, ...] | list[str]) 
 
 
 def load_noise(genome: dict[str, Any], per_homozygous_locus: float = 0.025) -> float:
-    loci = genome.get("load", [])
-    burden = sum(1 for pair in loci if pair[0] and pair[1])
+    burden = load_homozygous_locus_count(genome)
     return min(1.0, burden * per_homozygous_locus)
+
+
+def load_homozygous_locus_count(genome: dict[str, Any]) -> int:
+    """Count load loci with two expressed deleterious alleles."""
+    return sum(1 for pair in genome.get("load", []) if len(pair) == 2 and pair[0] and pair[1])
+
+
+def load_heterozygous_locus_count(genome: dict[str, Any]) -> int:
+    """Count load loci carrying exactly one deleterious allele."""
+    return sum(1 for pair in genome.get("load", []) if len(pair) == 2 and bool(pair[0]) != bool(pair[1]))
+
+
+def load_fitness_multiplier(
+    genome: dict[str, Any], homozygous_cost: float = 0.04,
+    heterozygous_dominance: float = 0.1,
+) -> float:
+    """Multiplicative viability/fecundity from recessive deleterious load.
+
+    ``homozygous_cost`` is the fitness reduction per homozygous locus. A
+    heterozygote incurs ``heterozygous_dominance`` times that cost, where the
+    dominance parameter is the conventional ``h`` in ``1 - h*s``.
+    """
+    cost = min(1.0, max(0.0, float(homozygous_cost)))
+    dominance = min(1.0, max(0.0, float(heterozygous_dominance)))
+    heterozygous_cost = min(1.0, cost * dominance)
+    homozygous_count = load_homozygous_locus_count(genome)
+    heterozygous_count = load_heterozygous_locus_count(genome)
+    return (1.0 - cost) ** homozygous_count * (1.0 - heterozygous_cost) ** heterozygous_count
 
 
 def deleterious_load_frequency(genomes: list[dict[str, Any]]) -> float:

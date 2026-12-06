@@ -26,7 +26,7 @@ def _parser() -> argparse.ArgumentParser:
     # These parser entries forward the remaining arguments to the poker-side CLI.
     sub.add_parser("bench", help="run the held-out benchmark")
     sub.add_parser("play", help="play against a poker policy")
-    sub.add_parser("champion", help="benchmark shortlisted fossils and choose a champion")
+    sub.add_parser("champion", help="benchmark one run or run a staged two-run champion playoff")
     return parser
 
 

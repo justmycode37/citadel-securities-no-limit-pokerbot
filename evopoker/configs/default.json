@@ -38,6 +38,8 @@
   },
   "biology": {
     "load_loci": 24,
+    "load_homozygous_selection_cost": 0.04,
+    "load_heterozygous_dominance": 0.1,
     "base_mutation_rate": 0.0008,
     "hybrid_incompatibility": 10.0
   },
@@ -50,8 +52,8 @@
     "selection_noise_sd_per_200_hands": 65.0,
     "selection_scale_bb_per_100": 10.0,
     "duplicate_hand_fraction": 0.5,
-    "within_deme_fitness_weight": 0.35,
-    "duplicate_fitness_weight": 0.65,
+    "within_deme_fitness_weight": 0.15,
+    "duplicate_fitness_weight": 0.85,
     "fitness_transform_scale_bb_per_100": 50.0,
     "duplicate_selection_prior_variance": 1000.0,
     "duplicate_selection_noise_fallback_sd_per_200_hands": 65.0,
@@ -59,6 +61,7 @@
     "duplicate_panel_refresh_generations": 25,
     "duplicate_panel_fossil_min_age": 25,
     "duplicate_panel_fossil_count": 12,
+    "duplicate_panel_fossil_min_hands": 450,
     "parent_selection_strength": 1.0,
     "adult_survival": 0.78,
     "senescence": 0.09,
@@ -73,7 +76,8 @@
       "maniac",
       "tag",
       "lag",
-      "pot-odds"
+      "pot-odds",
+      "limp-punisher"
     ],
     "history_seasons": 10
   },

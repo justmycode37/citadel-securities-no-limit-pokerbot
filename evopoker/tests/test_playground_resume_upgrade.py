@@ -14,8 +14,10 @@ from evopoker.biology.genetics import (
 )
 from evopoker.biology.metrics import snapshot_metrics
 from evopoker.playground import (
-    CODE_VERSION, _continue_generations, _effective_fitness_settings,
-    _policy_code_version, _upgrade_individual_schema, evolve, resume_run,
+    CODE_VERSION, _apply_resume_config_defaults, _backfill_score_history_provenance,
+    _align_ranking_provenance, _continue_generations, _effective_fitness_settings,
+    _duplicate_fossil_min_hands, _policy_code_version, _upgrade_individual_schema,
+    evolve, resume_run,
 )
 from evopoker.tests.test_bio_arena import fake_play_table
 
@@ -55,6 +57,8 @@ class ResumeUpgradeTests(unittest.TestCase):
         self.assertEqual(settings["selection_noise_sd_per_200_hands"], 37.0)
         self.assertEqual(settings["duplicate_noise_floor_sd_per_200_hands"], 11.0)
         self.assertEqual(settings["duplicate_selection_noise_fallback_sd_per_200_hands"], 23.0)
+        self.assertEqual(settings["within_deme_fitness_weight"], 0.15)
+        self.assertEqual(settings["duplicate_fitness_weight"], 0.85)
 
     def test_legacy_instance_fields_recover_birth_mode_and_kinship_from_lineage(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -209,6 +213,182 @@ class ResumeUpgradeTests(unittest.TestCase):
             self.assertEqual(upgrade_rows[0]["to_version"], CODE_VERSION)
             self.assertEqual(upgraded["code_version"], CODE_VERSION)
             self.assertEqual(metadata["seed"], 1882)
+            self.assertEqual(upgraded["config"]["biology"]["load_homozygous_selection_cost"], 0.04)
+            self.assertEqual(upgraded["config"]["biology"]["load_heterozygous_dominance"], 0.1)
+            self.assertEqual(upgraded["config"]["ecology"]["duplicate_fitness_weight"], 0.85)
+            self.assertEqual(upgraded["config"]["ecology"]["duplicate_panel_fossil_min_hands"], 1)
+            self.assertEqual(metadata["effective_fitness_settings"]["load_homozygous_selection_cost"], 0.04)
+            self.assertEqual(upgrade_rows[0]["config_defaults_applied"]["ecology.duplicate_fitness_weight"]["to"], 0.85)
+            self.assertEqual(upgrade_rows[0]["effective_fitness_settings"]["duplicate_fitness_weight"], 0.85)
+
+    def test_resume_recovers_if_config_migration_checkpoint_commit_precedes_run_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = evolve(_config(root / "founders"), root / "run", play_table=fake_play_table)
+            checkpoint_path = run / "checkpoint.pkl"
+            with checkpoint_path.open("rb") as stream:
+                checkpoint = pickle.load(stream)
+            checkpoint["code_version"] = "evopoker-centered-panel-kinship-river-v7"
+            with checkpoint_path.open("wb") as stream:
+                pickle.dump(checkpoint, stream, protocol=pickle.HIGHEST_PROTOCOL)
+
+            with patch(
+                "evopoker.playground._write_json_atomic",
+                side_effect=OSError("interrupted metadata replace"),
+            ):
+                with self.assertRaisesRegex(OSError, "interrupted metadata replace"):
+                    resume_run(run, generations=0, workers=1, play_table=fake_play_table)
+
+            with checkpoint_path.open("rb") as stream:
+                partially_upgraded = pickle.load(stream)
+            self.assertEqual(partially_upgraded["code_version"], CODE_VERSION)
+            self.assertEqual(partially_upgraded["config"]["biology"]["load_homozygous_selection_cost"], 0.04)
+            old_metadata = json.loads((run / "run.json").read_text(encoding="utf-8"))
+            self.assertNotIn("load_homozygous_selection_cost", old_metadata["config"].get("biology", {}))
+
+            resume_run(run, generations=0, workers=1, play_table=fake_play_table)
+
+            repaired_metadata = json.loads((run / "run.json").read_text(encoding="utf-8"))
+            event_rows = [
+                json.loads(line) for line in (run / "events.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(
+                repaired_metadata["config"]["biology"]["load_homozygous_selection_cost"], 0.04,
+            )
+            self.assertEqual(sum(event.get("event") == "code_upgrade" for event in event_rows), 1)
+
+    def test_resume_updates_old_default_weight_and_adds_limp_punisher(self):
+        config = {
+            "biology": {},
+            "ecology": {
+                "duplicate_fitness_weight": 0.65,
+                "baseline_zoo": [
+                    "random-legal", "calling-station", "nit", "maniac", "tag", "lag", "pot-odds",
+                ],
+            },
+        }
+
+        changes = _apply_resume_config_defaults(config)
+
+        self.assertEqual(config["ecology"]["duplicate_fitness_weight"], 0.85)
+        self.assertEqual(config["ecology"]["within_deme_fitness_weight"], 0.15)
+        self.assertEqual(config["ecology"]["baseline_zoo"][-1], "limp-punisher")
+        self.assertEqual(changes["ecology.baseline_zoo"]["to"][-1], "limp-punisher")
+
+    def test_duplicate_fossil_gate_has_consistent_default_and_custom_fallback(self):
+        default_config = json.loads(
+            (Path(__file__).parents[1] / "configs" / "default.json").read_text(encoding="utf-8"),
+        )
+        self.assertEqual(_duplicate_fossil_min_hands(default_config), 450)
+        self.assertEqual(_duplicate_fossil_min_hands({"fossil_min_hands": 600, "ecology": {}}), 300)
+        self.assertEqual(
+            _duplicate_fossil_min_hands({
+                "fossil_min_hands": 900,
+                "ecology": {"duplicate_hand_fraction": 0.4},
+            }),
+            360,
+        )
+
+    def test_partial_provenance_is_padded_before_appending_new_season_metadata(self):
+        aligned = _align_ranking_provenance(
+            [{"generation": 9, "hands": 30, "code_version": "v8"}], [10, 30],
+        )
+        self.assertEqual([item["hands"] for item in aligned], [10, 30])
+        self.assertIsNone(aligned[0]["generation"])
+        self.assertFalse(aligned[0]["provenance_recovered"])
+        self.assertEqual(aligned[1]["generation"], 9)
+
+    def test_partial_provenance_is_padded_before_appending_new_season_metadata(self):
+        aligned = _align_ranking_provenance(
+            [{"generation": 9, "hands": 30, "code_version": "v8"}], [10, 30],
+        )
+        self.assertEqual([item["hands"] for item in aligned], [10, 30])
+        self.assertIsNone(aligned[0]["generation"])
+        self.assertFalse(aligned[0]["provenance_recovered"])
+        self.assertEqual(aligned[1]["generation"], 9)
+
+    def test_provenance_backfill_aligns_partial_history_and_resolves_version_by_season(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            individual = Individual("provenance-bot", random_genome(random.Random(708), 0))
+            individual.duplicate_score_history = [1.0, 2.0]
+            individual.duplicate_panel_score_history = [11.0, 12.0]
+            individual.duplicate_hands_history = [100, 200]
+            individual.duplicate_noise_history = [5.0, 5.0]
+            individual.duplicate_ranking_history = [{
+                "generation": 20, "hands": 200, "panel_id": "panel-20",
+                "code_version": "v8", "policy_code_version": "policy-v8",
+            }]
+            individual.within_deme_energy_history = [1.0, 2.0]
+            individual.within_deme_hands_history = [50, 60]
+            individual.within_deme_ranking_history = [{"generation": 20, "hands": 60}]
+            metrics_rows = [
+                {
+                    "generation": generation,
+                    "training_panel_id": f"panel-{generation}",
+                    "policy_code_version": f"policy-{generation}",
+                    "energy_accounting": {"duplicate_panel": {"hands_by_individual": {individual.id: hands}}},
+                }
+                for generation, hands in ((10, 100), (20, 200))
+            ]
+            (directory / "metrics.jsonl").write_text(
+                "".join(json.dumps(row) + "\n" for row in metrics_rows), encoding="utf-8",
+            )
+            upgrade_rows = [
+                {"event": "code_upgrade", "generation": 10, "from_version": "v6", "to_version": "v7"},
+                {"event": "code_upgrade", "generation": 20, "from_version": "v7", "to_version": "v8"},
+            ]
+            (directory / "events.jsonl").write_text(
+                "".join(json.dumps(row) + "\n" for row in upgrade_rows), encoding="utf-8",
+            )
+            checkpoint = {
+                "population": [[individual]], "output_offsets": {
+                    "metrics.jsonl": (directory / "metrics.jsonl").stat().st_size,
+                    "events.jsonl": (directory / "events.jsonl").stat().st_size,
+                },
+            }
+
+            _backfill_score_history_provenance(checkpoint, directory)
+
+        self.assertEqual(
+            [(row["generation"], row["code_version"]) for row in individual.duplicate_ranking_history],
+            [(10, "v7"), (20, "v8")],
+        )
+        self.assertEqual(
+            [row["hands"] for row in individual.within_deme_ranking_history], [50, 60],
+        )
+        self.assertFalse(individual.within_deme_ranking_history[0]["provenance_recovered"])
+        self.assertEqual(individual.within_deme_ranking_history[1]["generation"], 20)
+
+    def test_ambiguous_legacy_hgt_clears_score_history_before_fossil_ranking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            individual = Individual("hgt-recipient", random_genome(random.Random(709), 0))
+            individual.energy_history = [1.0]
+            individual.hands_history = [600]
+            individual.within_deme_energy_history = [1.0]
+            individual.within_deme_hands_history = [300]
+            individual.duplicate_score_history = [10.0]
+            individual.duplicate_panel_score_history = [10.0]
+            individual.duplicate_hands_history = [300]
+            individual.duplicate_noise_history = [5.0]
+            hgt = {
+                "generation": 5, "event": "horizontal_gene_transfer",
+                "parameters": {"recipient": individual.id},
+            }
+            (directory / "events.jsonl").write_text(json.dumps(hgt) + "\n", encoding="utf-8")
+            checkpoint = {
+                "population": [[individual]], "output_offsets": {
+                    "events.jsonl": (directory / "events.jsonl").stat().st_size,
+                },
+            }
+
+            _backfill_score_history_provenance(checkpoint, directory)
+
+        self.assertEqual(individual.energy_history, [])
+        self.assertEqual(individual.hands_history, [])
+        self.assertEqual(individual.duplicate_score_history, [])
+        self.assertEqual(individual.duplicate_hands_history, [])
 
     def test_readable_conflicting_seed_is_rejected_during_metadata_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -232,6 +412,7 @@ class ResumeUpgradeTests(unittest.TestCase):
                 "duplicate_selection_prior_variance": 678.0,
                 "duplicate_selection_noise_fallback_sd_per_200_hands": 31.0,
                 "duplicate_noise_floor_sd_per_200_hands": 9.0,
+                "duplicate_panel_fossil_min_hands": 1,
             })
             run = evolve(config, root / "run", workers=1, play_table=fake_play_table)
             resume_run(run, generations=2, workers=1, play_table=fake_play_table)

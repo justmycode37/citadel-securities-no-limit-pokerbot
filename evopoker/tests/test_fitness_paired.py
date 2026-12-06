@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from evopoker.baselines import BASELINE_NAMES
 from evopoker.biology.genetics import Individual, random_genome
 from evopoker.biology.population import shrunk_bb_per_100, shrunk_paired_bb_per_100
 from evopoker.playground import (
@@ -36,6 +37,7 @@ class PairedFitnessTests(unittest.TestCase):
         ]
         paired_deals: dict[str, dict[int, tuple[int, int]]] = {adult.id: {} for adult in adults}
         candidate_stream_ids: dict[str, dict[int, str]] = {adult.id: {} for adult in adults}
+        paired_opponents: dict[str, dict[int, tuple[str, ...]]] = {adult.id: {} for adult in adults}
 
         def recording_table(seats, hands, climate, seed):
             genomes = [index for index, seat in enumerate(seats) if seat["kind"] == "genome"]
@@ -44,6 +46,10 @@ class PairedFitnessTests(unittest.TestCase):
                 candidate_id = seats[candidate_index]["paired_source_id"]
                 candidate_stream_ids[candidate_id][candidate_index] = seats[candidate_index]["id"]
                 paired_deals[candidate_id][candidate_index] = (seed, hands)
+                paired_opponents[candidate_id][candidate_index] = tuple(
+                    str(seat["panel_seat_id"])
+                    for index, seat in enumerate(seats) if index != candidate_index
+                )
                 value = ((seed % 19) - 9) * hands / 100.0
                 net = [0.0] * len(seats)
                 net[candidate_index] = value
@@ -72,10 +78,11 @@ class PairedFitnessTests(unittest.TestCase):
             self.assertEqual(set(candidate_stream_ids[adult.id].values()), {
                 f"training-candidate-d0-r{seat}" for seat in range(6)
             })
+            self.assertEqual(paired_opponents[adult.id], paired_opponents[adults[0].id])
             self.assertEqual(adult.hands_history, [24])
             self.assertEqual(adult.within_deme_hands_history, [12])
             self.assertEqual(adult.duplicate_hands_history, [12])
-        self.assertEqual(len(checkpoint["training_panel"]["seats"]), 7)
+        self.assertEqual(len(checkpoint["training_panel"]["seats"]), len(BASELINE_NAMES))
         self.assertEqual(accounting["fitness_configuration"]["duplicate_hand_fraction"], 0.5)
         self.assertEqual(len(accounting["fitness_components"]), 1)
         self.assertIn("duplicate_score_sd_bb_per_100", accounting)
@@ -130,6 +137,140 @@ class PairedFitnessTests(unittest.TestCase):
                 self.assertEqual(counts, {"baseline": 1, "founder": 3, "fossil": 1})
                 played.update(seat["id"] for seat in lineup)
         self.assertEqual(len(played), 91)
+
+    def test_seasonal_panel_permutations_are_repeatable_and_reassign_fossils(self):
+        seats = (
+            [{"kind": "baseline", "id": f"training-baseline-b{index}"} for index in range(7)]
+            + [{"kind": "genome", "id": f"training-founder-f{index}"} for index in range(18)]
+            + [{"kind": "genome", "id": f"training-fossil-x{index}"} for index in range(12)]
+        )
+        panel = {
+            "seats": seats,
+            "last_refresh_generation": 0,
+            "rotation_orders": _training_panel_rotation_orders(seats, 321, 0),
+        }
+
+        first = _panel_lineups(panel, 6, 42, 2, run_seed=321)
+        repeated = _panel_lineups(panel, 6, 42, 2, run_seed=321)
+        next_season = _panel_lineups(panel, 6, 44, 2, run_seed=321)
+        other_seed = _panel_lineups(panel, 6, 42, 2, run_seed=322)
+        first_fossils = {
+            rotation: next(seat["id"] for seat in lineup if seat["id"].startswith("training-fossil-"))
+            for rotation, lineup in enumerate(first)
+        }
+        next_fossils = {
+            rotation: next(seat["id"] for seat in lineup if seat["id"].startswith("training-fossil-"))
+            for rotation, lineup in enumerate(next_season)
+        }
+
+        self.assertEqual(first, repeated)
+        self.assertEqual(len(set(first_fossils.values())), 6)
+        self.assertEqual(len(set(next_fossils.values())), 6)
+        self.assertNotEqual(first_fossils, next_fossils)
+        self.assertNotEqual(first, other_seed)
+        canonical_categories = ["baseline", "founder", "founder", "founder", "fossil"]
+        self.assertTrue(any(
+            [seat["kind"] for seat in lineup] != canonical_categories
+            for lineup in first
+        ))
+
+    def test_unknown_configured_baseline_is_skipped_until_registered(self):
+        adults = [
+            Individual(f"baseline-skip-{index}", random_genome(random.Random(index), 0), age=2, deme=0)
+            for index in range(2)
+        ]
+
+        def recording_table(seats, hands, climate, seed):
+            if "limp-punisher" in BASELINE_NAMES:
+                self.assertEqual(sum(seat.get("kind") == "baseline" for seat in seats), 1)
+            else:
+                self.assertFalse(any(seat.get("kind") == "baseline" for seat in seats))
+            return _Result([0.0] * len(seats), hands)
+
+        accounting = play_season(
+            [adults], {"stack_bb": 100.0, "ante_bb": 0.0, "table_size": 2},
+            {
+                "hands_per_table": 10, "tables_per_individual_per_season": 1,
+                "selection_enabled": False, "baseline_table_fraction": 1.0,
+                "baseline_zoo": ["limp-punisher"], "cross_deme_visitor_rate": 0.0,
+            },
+            random.Random(12), recording_table, workers=1,
+        )
+
+        state = {}
+        panel = _refresh_training_panel(
+            state, {"baseline_zoo": ["limp-punisher"]}, 0, [], None, run_seed=1,
+        )
+        panel_names = {
+            seat.get("name") for seat in panel["seats"] if seat.get("kind") == "baseline"
+        }
+        if "limp-punisher" in BASELINE_NAMES:
+            self.assertIn("limp-punisher", panel_names)
+        else:
+            self.assertNotIn("limp-punisher", panel_names)
+        self.assertEqual(
+            accounting["duplicate_panel"]["unavailable_baseline_names"],
+            [] if "limp-punisher" in BASELINE_NAMES else ["limp-punisher"],
+        )
+
+    def test_typo_in_configured_baseline_fails_clearly(self):
+        adults = [
+            Individual(f"bad-baseline-{index}", random_genome(random.Random(index + 80), 0), age=2, deme=0)
+            for index in range(2)
+        ]
+        with self.assertRaisesRegex(ValueError, "Unknown baseline names"):
+            play_season(
+                [adults], {"stack_bb": 100.0, "ante_bb": 0.0, "table_size": 2},
+                {"baseline_zoo": ["misspelled-baseline"]}, random.Random(81),
+            )
+
+    def test_fitness_components_report_weighted_marginal_standard_deviations(self):
+        adults = [
+            Individual(
+                f"weighted-{index}", random_genome(random.Random(index + 100), 0), age=2, deme=0,
+                energy_history=[], hands_history=[],
+            )
+            for index in range(6)
+        ]
+        for index, adult in enumerate(adults):
+            adult.within_deme_energy_history = [float(index * index)]
+            adult.within_deme_hands_history = [200]
+
+        def candidate_value_table(seats, hands, climate, seed):
+            candidate_index = next(
+                index for index, seat in enumerate(seats)
+                if seat.get("id", "").startswith("training-candidate-")
+            )
+            source_index = int(seats[candidate_index]["paired_source_id"].split("-")[-1])
+            net = [0.0] * len(seats)
+            net[candidate_index] = (source_index - 2.5) * hands / 100.0
+            return _Result(net, hands)
+
+        accounting = play_season(
+            [adults], {"stack_bb": 100.0, "ante_bb": 0.0, "table_size": 6},
+            {
+                "hands_per_table": 100, "tables_per_individual_per_season": 1,
+                "duplicate_hand_fraction": 1.0, "within_deme_fitness_weight": 0.35,
+                "duplicate_fitness_weight": 0.85, "selection_enabled": True,
+                "duplicate_noise_floor_sd_per_200_hands": 1.0,
+            },
+            random.Random(112), candidate_value_table, workers=1,
+            generation=4, run_seed=314, checkpoint_state={},
+        )
+
+        components = accounting["fitness_components"][0]
+        within = components["within_deme"]
+        duplicate = components["duplicate"]
+        weight_total = within["weight"] + duplicate["weight"]
+        self.assertAlmostEqual(
+            within["weighted_marginal_sd_bb_per_100"],
+            within["sd_shrunk_bb_per_100"] * within["weight"] / weight_total,
+        )
+        self.assertAlmostEqual(
+            duplicate["weighted_marginal_sd_bb_per_100"],
+            duplicate["sd_shrunk_bb_per_100"] * duplicate["weight"] / weight_total,
+        )
+        self.assertEqual(duplicate["weight"], 0.85)
 
     def test_small_tables_rotate_categories_and_small_rosters_do_not_repeat_seats(self):
         seats = (

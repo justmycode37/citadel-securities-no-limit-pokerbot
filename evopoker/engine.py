@@ -133,7 +133,8 @@ def play_hand(policies: Sequence[Any], seat_ids: Sequence[str] | None = None,
     stats: list[dict[str, float | int]] = [
         {"vpip_hands": 0, "pfr_hands": 0, "bets": 0, "raises": 0, "calls": 0,
          "folds_to_bet": 0, "faced_bet": 0, "saw_flop": 0, "showdowns": 0,
-         "showdown_wins": 0, "bb_won_showdown": 0.0}
+         "showdown_wins": 0, "bb_won_showdown": 0.0,
+         "open_limp_hands": 0, "overlimp_hands": 0}
         for _ in range(n)
     ]
     positions = _position_names(n, button)
@@ -152,6 +153,8 @@ def play_hand(policies: Sequence[Any], seat_ids: Sequence[str] | None = None,
     last_aggressor: int | None = None
     last_bet_size = BIG_BLIND
     action_history: list[dict[str, Any]] = []
+    preflop_call_count = 0
+    preflop_aggression_seen = False
     # One deterministic stream per seat avoids hashing/seeding a new Random
     # for every action while keeping one player's random draws independent of
     # how often another policy samples.
@@ -165,6 +168,7 @@ def play_hand(policies: Sequence[Any], seat_ids: Sequence[str] | None = None,
 
     def betting_round(street: str, order: list[int]) -> None:
         nonlocal current_bet, min_raise_size, preflop_aggressor, last_aggressor, last_bet_size
+        nonlocal preflop_call_count, preflop_aggression_seen
         pending = [i for i in order if not folded[i] and stacks[i] > 1e-12]
         raise_rights = [True] * n
         while pending and len(active_seats()) > 1:
@@ -291,14 +295,25 @@ def play_hand(policies: Sequence[Any], seat_ids: Sequence[str] | None = None,
                                                and stacks[i] > 1e-12 and i not in acted
                                                and i not in pending)
             raise_rights[seat] = False
+            preflop_call_type = None
+            if street == "preflop" and action == "call" and paid > 1e-12:
+                if not preflop_aggression_seen:
+                    preflop_call_type = "overlimp" if preflop_call_count else "open_limp"
+                    stats[seat][f"{preflop_call_type}_hands"] = 1
+                preflop_call_count += 1
+            elif street == "preflop" and action in {"bet", "raise", "all_in", "jam"}:
+                preflop_aggression_seen = True
             if street == "preflop" and paid > 1e-12:
                 # Forced blinds do not count; voluntary preflop action does.
                 stats[seat]["vpip_hands"] = 1
             if street == "preflop" and action in {"bet", "raise", "all_in", "jam"}:
                 stats[seat]["pfr_hands"] = 1
-            action_history.append({"seat": seat, "seat_id": seat_ids[seat], "position": positions[seat],
-                                   "street": street, "action": action, "paid": paid,
-                                   "current_bet": current_bet})
+            trace = {"seat": seat, "seat_id": seat_ids[seat], "position": positions[seat],
+                     "street": street, "action": action, "paid": paid,
+                     "current_bet": current_bet}
+            if preflop_call_type is not None:
+                trace["preflop_call_type"] = preflop_call_type
+            action_history.append(trace)
             if len(active_seats()) <= 1:
                 break
 
@@ -350,6 +365,8 @@ def play_hand(policies: Sequence[Any], seat_ids: Sequence[str] | None = None,
         stats[i].update({
             "vpip": float(stats[i]["vpip_hands"]),
             "pfr": float(stats[i]["pfr_hands"]),
+            "open_limp": float(stats[i]["open_limp_hands"]),
+            "overlimp": float(stats[i]["overlimp_hands"]),
             "af": aggression / max(1, calls),
             "wtsd": showdowns / max(1, saw_flop),
             "wsd": float(stats[i]["showdown_wins"]) / max(1, showdowns),

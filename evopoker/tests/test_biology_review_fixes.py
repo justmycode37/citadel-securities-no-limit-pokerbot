@@ -7,10 +7,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from evopoker.biology.genetics import Individual, random_genome
+from evopoker.biology.genetics import Individual, mutation_multiplier, random_genome
 from evopoker.biology.population import migrate, reproduce_generation, shrunk_bb_per_100
 from evopoker.playground import (
-    _atomic_checkpoint, _reproduction_metrics, _write_json_atomic,
+    _atomic_checkpoint, _reproduction_metrics, _selection_parent_snapshot, _write_json_atomic,
     evolve, play_season, resume_run,
 )
 from evopoker.tests.test_bio_arena import FakeTableResult, fake_play_table
@@ -248,6 +248,9 @@ class BiologyReviewFixTests(unittest.TestCase):
         self.assertEqual(set(row["selection_differentials"]), {
             "parent_count", "covariance_offspring_count_poker_score", "covariance_offspring_count_fecundity",
             "covariance_offspring_count_selfing", "covariance_offspring_count_age",
+            "covariance_offspring_count_load_homozygous_loci",
+            "covariance_offspring_count_load_heterozygous_loci",
+            "covariance_offspring_count_expressed_mutation_rate",
         })
         self.assertEqual(
             sum(item["offspring_count"] for item in row["offspring_counts_by_parent"]),
@@ -262,7 +265,52 @@ class BiologyReviewFixTests(unittest.TestCase):
         self.assertIn("migration_proposal_count", row)
         self.assertEqual(set(row["standardized_selection_gradients"]) - {"pooled_deme_count", "response"}, {
             "poker_score", "fecundity", "selfing", "age",
+            "load_homozygous_loci", "load_heterozygous_loci", "expressed_mutation_rate",
         })
+
+    def test_load_and_mutation_predictors_use_expressed_values_and_realized_gametes(self):
+        first_genome = random_genome(random.Random(701), load_loci=0)
+        second_genome = random_genome(random.Random(702), load_loci=0)
+        _set_gene(first_genome, "lh_mutation_rate", 0.8)
+        _set_gene(second_genome, "lh_mutation_rate", 0.2)
+        first_genome["load"] = [[1, 1], [0, 1]]
+        second_genome["load"] = [[0, 0], [0, 0]]
+        first = Individual("load-high", first_genome, age=2, deme=0)
+        second = Individual("load-low", second_genome, age=2, deme=0)
+
+        snapshot = _selection_parent_snapshot(
+            [[first, second]], {}, {"base_mutation_rate": 0.001}, mutagen_multiplier=4.0,
+        )
+        by_id = {row["individual"]: row for row in snapshot}
+        self.assertEqual(by_id["load-high"]["load_homozygous_loci"], 1.0)
+        self.assertEqual(by_id["load-low"]["load_homozygous_loci"], 0.0)
+        self.assertEqual(by_id["load-high"]["load_heterozygous_loci"], 1.0)
+        self.assertEqual(by_id["load-low"]["load_heterozygous_loci"], 0.0)
+        self.assertAlmostEqual(
+            by_id["load-high"]["expressed_mutation_rate"],
+            0.001 * mutation_multiplier(first_genome) * 4.0,
+        )
+        self.assertAlmostEqual(
+            by_id["load-low"]["expressed_mutation_rate"],
+            0.001 * mutation_multiplier(second_genome) * 4.0,
+        )
+
+        children = [
+            Individual("gamete-child-a", random_genome(random.Random(703), 0), parents=("load-high", "load-high")),
+            Individual("gamete-child-b", random_genome(random.Random(704), 0), parents=("load-high", "load-low")),
+        ]
+        metrics = _reproduction_metrics(snapshot, children)
+        differentials = metrics["selection_differentials"]
+        self.assertAlmostEqual(differentials["covariance_offspring_count_load_homozygous_loci"], 0.5)
+        self.assertAlmostEqual(differentials["covariance_offspring_count_load_heterozygous_loci"], 0.5)
+        expected_rate_covariance = (
+            by_id["load-high"]["expressed_mutation_rate"]
+            - by_id["load-low"]["expressed_mutation_rate"]
+        ) / 2.0
+        self.assertAlmostEqual(
+            differentials["covariance_offspring_count_expressed_mutation_rate"],
+            expected_rate_covariance,
+        )
 
     def test_selfed_offspring_contributes_two_gametes_to_selection_gradients(self):
         rng = random.Random(2410)

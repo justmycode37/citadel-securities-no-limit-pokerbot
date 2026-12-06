@@ -78,10 +78,11 @@ class RiverActionClosedTests(unittest.TestCase):
                "call_amount": 95.0, "pot": 110.0, "current_bet": 100.0,
                "players": players}
 
-        self.assertFalse(_postflop_call_is_terminal(obs))
-        # Hero calls all-in for 5. The eligible pot is 25: 10 from hero,
-        # 10 matched from the bettor, and 5 from the other caller.
-        self.assertAlmostEqual(_postflop_pot_odds(obs), 5.0 / 25.0)
+        self.assertTrue(_postflop_call_is_terminal(obs))
+        # The pending caller adds 5 eligible chips if they fold and 10 if they
+        # call. With no history, the neutral 50% prior prices their two cases
+        # at an expected eligible pot of 27.5.
+        self.assertAlmostEqual(_postflop_pot_odds(obs), 5.0 / 27.5)
 
     def test_nonriver_all_in_without_player_list_is_still_terminal(self):
         self.assertTrue(_postflop_call_is_terminal({

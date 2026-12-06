@@ -35,7 +35,11 @@ Gene list and meaning: `evopoker/genome_spec.json` (all genes in [0,1], ordered 
   fresh draws; current records explicitly distinguish fixed fallback-template clones from fresh draws.
 - **Genetic load.** Each individual also carries `LOAD_LOCI` (default 24) biallelic load loci, wild type or
   deleterious-recessive. Each homozygous deleterious locus adds a fixed amount of decision noise / leaks
-  (e.g. random misclicks). This gives real inbreeding depression and purging after bottlenecks.
+  (e.g. random misclicks) and a multiplicative default 4% reduction in survival and fertility; heterozygotes
+  receive the configured dominance fraction of that cost (default `h = 0.1`). Load costs are configurable in
+  `biology.load_homozygous_selection_cost` and `biology.load_heterozygous_dominance`, and are disabled with
+  other selection when `ecology.selection_enabled` is false. This gives direct inbreeding depression and
+  purging after bottlenecks.
 - **Meiosis.** Gametes are made by recombination between homologs; the number of crossovers per
   chromosome is Poisson with mean from `lh_recombination`; crossover points are uniform along the gene
   order (so neighboring genes are linked). Independent assortment between chromosomes.
@@ -73,22 +77,30 @@ Gene list and meaning: `evopoker/genome_spec.json` (all genes in [0,1], ordered 
   share of their planned hands (default 50%) for duplicate tables against a frozen training panel: the baseline
   zoo, LLM founders, and a sampled set of the run's own fossils. Fossils must be at least 25 generations old;
   the fossil sample refreshes every 25 generations, is deduplicated by genome hash, and the panel is stored in
-  the checkpoint. At six-max, each five-opponent lineup contains one baseline, three founders, and one fossil
+  the checkpoint. Unregistered names in `baseline_zoo` are skipped and listed in panel metrics until their
+  baseline implementation is available; they join on the next panel refresh after registration. At six-max,
+  each five-opponent lineup contains one baseline, three founders, and one fossil
   when all groups have enough distinct seats. Category counts do not repeat a panel ID within a lineup when
   enough seats exist; heads-up and three-max tables rotate category assignments across seats, demes, and
   generations so all available groups are sampled. The subset rotates by generation through each group. For a given deme and
-  season, every adult receives identical lineups, deterministic deal seeds, and candidate seat rotations.
-  Metrics record the panel roster ID and the panel seat IDs actually played in each deme. The remaining hands
+  season, every adult receives identical lineups, deterministic deal seeds, and candidate seat rotations. Fossil
+  assignment to hero rotations and opponent order are permuted deterministically by run seed, generation, and
+  deme, with the same mapping shared by every candidate in that deme-season. Metrics record the panel roster ID
+  and the panel seat IDs actually played in each deme. The remaining hands
   use random within-deme tables with occasional visitors and baseline bots, preserving frequency-dependent
   Red Queen dynamics. `hands_per_table`, `tables_per_individual_per_season`, and `duplicate_hand_fraction` are
   configurable; total planned hands per adult stay approximately constant. Before shrinking, each duplicate
   score is centered by subtracting the mean absolute panel score for the same deme and season. The centered
   score uses empirical-Bayes shrinkage with residual variance measured after removing candidate and seat
   effects. The uncentered panel-level mean is retained only as a diagnostic and never contributes to fitness.
-  Fitness combines the centered duplicate and within-deme shrunk scores using `duplicate_fitness_weight` and
-  `within_deme_fitness_weight`, then applies the exponential transform using
-  `fitness_transform_scale_bb_per_100` (default 50 bb/100). Fossils rank by their multi-season average centered
-  duplicate score when available, falling back to the within-deme score.
+  Fitness combines the centered duplicate and within-deme shrunk scores using `duplicate_fitness_weight`
+  (default 0.85) and `within_deme_fitness_weight` (default 0.15), then applies the exponential transform using
+  `fitness_transform_scale_bb_per_100` (default 50 bb/100). Per-deme records include each component's weighted
+  marginal standard deviation. Fossils rank by their multi-season average centered duplicate score when
+  available, falling back to the within-deme score; the fossil gate uses hands in the score history being ranked
+  (default minimum 450 duplicate hands; custom configs without an explicit gate derive it from
+  `fossil_min_hands * duplicate_hand_fraction`). Fossil records retain the ranking hands, seasons, panel IDs, simulator
+  versions, and policy versions.
 - **Juveniles.** Newborns that have not played are protected for a season, but cannot breed or undergo
   fitness-based survival selection. This protection ends after their first season; stranded adults with no
   table exposure then face normal mortality. Parent selection draws only from individuals with play history.
@@ -97,7 +109,8 @@ Gene list and meaning: `evopoker/genome_spec.json` (all genes in [0,1], ordered 
   Finite K + stochastic sampling = genetic drift is real, not faked.
 - **Selection strength** is a config value (uncertainty-shrunk score -> fixed-scale fitness
   transform), so drift-vs-selection balance is tunable and measurable. Each generation records covariance
-  of realized gamete contributions with poker score, fecundity, selfing, and age, plus selection gradients
+  of realized gamete contributions with poker score, fecundity, selfing, age, homozygous and heterozygous
+  load counts, and expressed mutation rate, plus selection gradients
   regressed on within-deme z-scores and pooled across demes. Selfed offspring contribute two gametes to these
   counts. The records also include offspring counts and the realized selfed-offspring fraction. Rank-deficient
   joint gradients retain estimable coefficients and report unidentifiable coefficients as null; marginal
@@ -151,8 +164,10 @@ counter; write to `lineage.jsonl`. Species births and extinctions are event reco
 the lineage measure; the `founder` field is only a seed-source tag. Migration metrics distinguish proposals
 from realized moves; `migration_count` means successful transfers. Energy records separate home-deme,
 visitor, and cross-deme-table exposure and include baseline-bot net bb.
-Every metrics row also records the effective fitness inputs used that season, policy code version, training-panel
-roster ID, and the panel seat IDs actually played by each deme. Fossil rows carry the same settings and panel ID.
+Every metrics row also records the effective fitness inputs used that season, including direct load-selection
+costs, simulator and policy code versions, training-panel roster ID, and the panel seat IDs actually played by
+each deme. Fossil rows carry the same settings and panel ID, plus provenance for each observation used in their
+ranking score. HGT resets score histories when it changes the recipient's expressed strategy phenotype.
 
 ## 6. Champions, fossil record and the benchmark
 
@@ -243,4 +258,10 @@ values). `load_noise` in [0,1] = extra decision noise from genetic load.
   user config. A missing or malformed `run.json` is regenerated from a validated checkpoint after resolving a
   stable run ID recovered from the checkpoint, metadata, or committed fossil prefix, while conflicting run
   identity and unsupported future model versions are rejected before output truncation.
+- Resume upgrades apply newly introduced selection defaults when a legacy checkpoint has no explicit setting,
+  replace the old default weight pair of 0.35/0.65 with 0.15/0.85, and set the default duplicate-fossil gate
+  to 450 hands when the run used the shipped default settings. They append `limp-punisher` to the legacy
+  shipped baseline roster; an unregistered pending baseline is skipped and reported until a later panel refresh
+  after its implementation is available. Custom settings are retained. Applied settings are recorded in the
+  `code_upgrade` event and the next metrics row.
 - Long runs are launched detached (`nohup`), never in a foreground agent turn.

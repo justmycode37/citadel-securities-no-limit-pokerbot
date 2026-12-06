@@ -8,7 +8,7 @@ from copy import deepcopy
 from typing import Any, Callable
 
 from .genetics import (
-    GENE_NAMES, Individual, attach_kinship_matrix, clone_individual,
+    GENE_NAMES, STRATEGY_GENES, Individual, attach_kinship_matrix, clone_individual,
     genetic_distance, random_genome, transfer_segment,
 )
 from .metrics import allele_diversity
@@ -62,6 +62,19 @@ def _stochastic_round(value: float, rng: random.Random) -> int:
     value = max(0.0, float(value))
     whole = math.floor(value)
     return whole + int(rng.random() < value - whole)
+
+
+def _reset_score_history(individual: Individual) -> None:
+    """Discard fitness observations that describe a pre-transfer phenotype."""
+    for name in (
+        "energy_history", "hands_history",
+        "within_deme_energy_history", "within_deme_hands_history",
+        "within_deme_ranking_history", "duplicate_score_history",
+        "duplicate_panel_score_history", "duplicate_hands_history",
+        "duplicate_noise_history", "duplicate_ranking_history",
+    ):
+        setattr(individual, name, [])
+    individual.fitness = 1.0
 
 
 def _immigrant(
@@ -320,8 +333,16 @@ def apply_events(
             candidates = [x for x in all_individuals if x.id != recipient.id]
             donor = max(candidates, key=lambda x: genetic_distance(recipient.genome, x.genome))
             recipient_genome = deepcopy(recipient.genome)
+            phenotype_before = recipient.phenotype()
             params.update(transfer_segment(recipient, donor, rng))
             had_effect = recipient.genome != recipient_genome
+            phenotype_after = recipient.phenotype() if had_effect else {}
+            strategy_phenotype_changed = any(
+                phenotype_before.get(gene) != phenotype_after.get(gene)
+                for gene in STRATEGY_GENES
+            ) if had_effect else False
+            if strategy_phenotype_changed:
+                _reset_score_history(recipient)
             chosen_deme = recipient.deme
             if had_effect:
                 affected_demes.add(recipient.deme)
@@ -330,6 +351,8 @@ def apply_events(
                 "donor": donor.id,
                 "recipient_deme": recipient.deme,
                 "donor_deme": donor.deme,
+                "strategy_phenotype_changed": strategy_phenotype_changed,
+                "score_history_reset": strategy_phenotype_changed,
             })
         elif name == "resource_boom_famine" and capacities:
             duration = max(1, int(params.get("duration", 3)))
