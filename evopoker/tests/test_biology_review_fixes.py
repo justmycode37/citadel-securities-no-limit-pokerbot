@@ -1,0 +1,370 @@
+from __future__ import annotations
+
+import json
+import random
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from evopoker.biology.genetics import Individual, random_genome
+from evopoker.biology.population import migrate, reproduce_generation, shrunk_bb_per_100
+from evopoker.playground import (
+    _atomic_checkpoint, _reproduction_metrics, _write_json_atomic,
+    evolve, play_season, resume_run,
+)
+from evopoker.tests.test_bio_arena import FakeTableResult, fake_play_table
+
+
+def _set_gene(genome, gene: str, value: float) -> None:
+    from evopoker.biology.genetics import GENE_LOCATIONS
+
+    chrom, index = GENE_LOCATIONS[gene]
+    for homolog in genome["chromosomes"][chrom]:
+        homolog["alleles"][index]["value"] = value
+
+
+def _empty_founders(path: Path) -> str:
+    path.mkdir()
+    return str(path)
+
+
+def _lifetime_gametes_by_fecundity(seed: int, fecundity_strength: float, group_size: int = 24):
+    """Run fixed neutral cohorts through the production survival/mating path."""
+    rng = random.Random(seed)
+    fecundities = (0.0, 0.5, 1.0)
+    population = []
+    cohort_ids: dict[str, float] = {}
+    for fecundity in fecundities:
+        for index in range(group_size):
+            genome = random_genome(rng, load_loci=0)
+            for gene, value in (
+                ("lh_fecundity", fecundity), ("lh_selfing", 0.0),
+                ("lh_choosiness", 0.0), ("lh_assortative", 0.5),
+            ):
+                _set_gene(genome, gene, value)
+            individual_id = f"cohort-{fecundity}-{index}"
+            cohort_ids[individual_id] = fecundity
+            population.append(Individual(
+                individual_id, genome, age=1, birth_generation=0,
+                energy_history=[0.0], hands_history=[100],
+            ))
+
+    initial_ids = set(cohort_ids)
+    gametes = {fecundity: 0 for fecundity in fecundities}
+    living_seasons = {fecundity: 0 for fecundity in fecundities}
+    capacity = len(population)
+    config = {
+        "ecology": {
+            "selection_enabled": True, "parent_selection_strength": 0.0,
+            "adult_survival": 0.78, "senescence": 0.09, "max_age": 8,
+            "fecundity_strength": fecundity_strength,
+        },
+        "biology": {"base_mutation_rate": 0.0, "hybrid_incompatibility": 0.0},
+    }
+    next_id = 1_000_000
+    for generation in range(80):
+        for individual in population:
+            if individual.age >= 1:
+                # Neutral poker fitness, with the same season exposure for all.
+                individual.energy_history = [0.0]
+                individual.hands_history = [100]
+            else:
+                # Newborns are unplayed in their protected first season.
+                individual.energy_history = []
+                individual.hands_history = []
+            if individual.id in initial_ids:
+                living_seasons[cohort_ids[individual.id]] += 1
+        next_population, next_id, children = reproduce_generation(
+            [population], [capacity], generation, rng, config, next_id,
+        )
+        for child in children:
+            for parent_id in child.parents:
+                if parent_id in initial_ids:
+                    gametes[cohort_ids[parent_id]] += 1
+        population = next_population[0]
+        if not any(individual.id in initial_ids for individual in population):
+            break
+
+    return {
+        fecundity: (gametes[fecundity] / group_size, living_seasons[fecundity] / group_size)
+        for fecundity in fecundities
+    }
+
+
+class BiologyReviewFixTests(unittest.TestCase):
+    def test_default_poker_prior_keeps_empirical_bayes_signal_material(self):
+        config = json.loads(Path("evopoker/configs/default.json").read_text(encoding="utf-8"))
+        ecology = config["ecology"]
+        raw_score = 15.0
+        observed = shrunk_bb_per_100(
+            [raw_score * 3], [300], ecology["selection_prior_variance"],
+            ecology["selection_noise_sd_per_200_hands"],
+        )
+        self.assertGreater(observed / raw_score, 0.5)
+        self.assertLess(observed / raw_score, 1.0)
+
+    def test_fecundity_calibration_counts_both_gametes_over_real_lifetimes(self):
+        config = json.loads(Path("evopoker/configs/default.json").read_text(encoding="utf-8"))
+        trials = [
+            _lifetime_gametes_by_fecundity(seed, config["ecology"]["fecundity_strength"])
+            for seed in (2401, 2402, 2403, 2404)
+        ]
+        gametes = {
+            fecundity: sum(trial[fecundity][0] for trial in trials) / len(trials)
+            for fecundity in (0.0, 0.5, 1.0)
+        }
+        lifetimes = {
+            fecundity: sum(trial[fecundity][1] for trial in trials) / len(trials)
+            for fecundity in (0.0, 0.5, 1.0)
+        }
+
+        self.assertLess(max(gametes.values()) / min(gametes.values()), 1.2, gametes)
+        self.assertGreater(lifetimes[0.0], lifetimes[1.0], lifetimes)
+        self.assertGreater(gametes[1.0] / lifetimes[1.0], gametes[0.0] / lifetimes[0.0], gametes)
+
+    def test_unplayed_individual_gets_one_protected_season_then_normal_mortality(self):
+        rng = random.Random(0)
+        unplayed = Individual("stranded", random_genome(rng, load_loci=0), age=3, birth_generation=4)
+        config = {
+            "ecology": {"adult_survival": 0.0, "selection_enabled": False, "max_age": 2},
+            "biology": {"base_mutation_rate": 0.0, "hybrid_incompatibility": 0.0},
+        }
+        protected, _, children = reproduce_generation([[unplayed]], [1], 4, rng, config, 1)
+        self.assertEqual(children, [])
+        self.assertEqual([item.id for item in protected[0]], ["stranded"])
+        self.assertEqual(protected[0][0].age, 4)
+        expired, _, children = reproduce_generation(protected, [1], 5, rng, config, 1)
+        self.assertEqual(children, [])
+        self.assertEqual(expired, [[]])
+
+    def test_lone_unplayed_adult_gets_no_baseline_when_fraction_is_zero(self):
+        individual = Individual("alone", random_genome(random.Random(4), load_loci=0), age=2)
+        accounting = play_season(
+            [[individual]], {"stack_bb": 25.0, "ante_bb": 0.0, "table_size": 6},
+            {"baseline_zoo": ["nit"], "baseline_table_fraction": 0.0,
+             "tables_per_individual_per_season": 1, "selection_enabled": False},
+            random.Random(5), fake_play_table, workers=1,
+        )
+        self.assertEqual(accounting["baseline_bots"]["seats"], 0)
+        self.assertEqual(accounting["baseline_bots"]["net_bb"], 0.0)
+        self.assertEqual(individual.hands_history, [])
+
+    def test_full_deme_migration_logs_intended_paired_replacement(self):
+        class OneWayProposalRandom:
+            def __init__(self):
+                self.trials = iter((0.1, 0.9))
+
+            def shuffle(self, values):
+                return None
+
+            def random(self):
+                return next(self.trials)
+
+            def choice(self, values):
+                return values[0]
+
+        rng = random.Random(8)
+        demes = [
+            [Individual("traveler", random_genome(rng, load_loci=0), age=1, deme=0)],
+            [Individual("resident", random_genome(rng, load_loci=0), age=1, deme=1)],
+        ]
+        proposals = []
+        moves = migrate(
+            demes, 0.5, "island", OneWayProposalRandom(), [1, 1], proposal_sink=proposals,
+        )
+        self.assertEqual({row["individual"] for row in moves}, {"traveler", "resident"})
+        self.assertEqual([len(deme) for deme in demes], [1, 1])
+        self.assertEqual([deme[0].id for deme in demes], ["resident", "traveler"])
+        self.assertEqual(moves[1]["exchange_displacement"], True)
+        self.assertEqual(proposals, [{"individual": "traveler", "from": 0, "to": 1, "realized": True}])
+
+    def test_energy_accounting_reports_baseline_and_visitor_exposures(self):
+        class VisitorRandom(random.Random):
+            def __init__(self):
+                super().__init__(0)
+                self.visitor_choices = iter((0, 1, 0))
+
+            def shuffle(self, values):
+                return None
+
+            def random(self):
+                return 0.0
+
+            def randrange(self, stop):
+                return next(self.visitor_choices) % stop
+
+        def accounting_table(seats, hands, climate, seed):
+            result = [1.0 if seat["kind"] == "genome" else -5.0 for seat in seats]
+            if all(seat["kind"] == "genome" for seat in seats):
+                result = [1.0, -1.0]
+            return FakeTableResult(result, hands, [{} for _ in seats])
+
+        demes = [
+            [Individual(f"d{deme}-{index}", random_genome(random.Random(deme * 10 + index), load_loci=0), age=2, deme=deme) for index in range(2)]
+            for deme in range(3)
+        ]
+        accounting = play_season(
+            demes, {"stack_bb": 25.0, "ante_bb": 0.0, "table_size": 2},
+            {"baseline_zoo": [], "baseline_table_fraction": 0.0,
+             "tables_per_individual_per_season": 1, "hands_per_table": 10,
+             "cross_deme_visitor_rate": 1.0, "selection_enabled": False},
+            VisitorRandom(), accounting_table, workers=1,
+        )
+        self.assertGreater(accounting["by_exposure"]["visitor"]["participation"], 0)
+        self.assertIsNotNone(accounting["by_exposure"]["visitor"]["bb_per_100"])
+
+        five = [Individual(f"baseline-{index}", random_genome(random.Random(index), load_loci=0), age=2, deme=0) for index in range(5)]
+        baseline = play_season(
+            [five], {"stack_bb": 25.0, "ante_bb": 0.0, "table_size": 6},
+            {"baseline_zoo": ["nit"], "baseline_table_fraction": 1.0,
+             "tables_per_individual_per_season": 1, "hands_per_table": 100,
+             "selection_enabled": False},
+            random.Random(77), accounting_table, workers=1,
+        )
+        self.assertEqual(baseline["baseline_bots"]["seats"], 1)
+        self.assertEqual(baseline["baseline_bots"]["net_bb"], -5.0)
+        self.assertEqual(baseline["by_exposure"]["home_deme"]["bb_per_100"], 1.0)
+
+    def test_generation_logs_selection_differentials_parentage_and_mating_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = {
+                "seed": 671, "generations": 1,
+                "population": {"demes": 2, "capacity": 6},
+                "demes": [{"name": "a", "founder_authors": []}, {"name": "b", "founder_authors": []}],
+                "founders": {"directory": _empty_founders(root / "founders")},
+                "climate": {"stack_bb": 25.0, "ante_bb": 0.0, "table_size": 3},
+                "biology": {"load_loci": 0, "base_mutation_rate": 0.0, "hybrid_incompatibility": 0.0},
+                "ecology": {"hands_per_table": 10, "tables_per_individual_per_season": 1,
+                            "selection_enabled": False, "adult_survival": 0.9, "senescence": 0.0,
+                            "max_age": 100, "baseline_table_fraction": 0.0, "baseline_zoo": [],
+                            "cross_deme_visitor_rate": 0.0},
+                "migration": {"model": "island", "rate": 1.0},
+                "runtime": {"workers": 1}, "fossil_count": 0, "events": {},
+            }
+            run = evolve(config, root / "run", play_table=fake_play_table)
+            row = json.loads((run / "metrics.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(set(row["selection_differentials"]), {
+            "parent_count", "covariance_offspring_count_poker_score", "covariance_offspring_count_fecundity",
+            "covariance_offspring_count_selfing", "covariance_offspring_count_age",
+        })
+        self.assertEqual(
+            sum(item["offspring_count"] for item in row["offspring_counts_by_parent"]),
+            2 * row["offspring_count"],
+        )
+        self.assertEqual(sum(row["offspring_count_distribution"].values()), row["selection_differentials"]["parent_count"])
+        self.assertGreaterEqual(row["selfed_offspring_fraction"], 0.0)
+        self.assertLessEqual(row["selfed_offspring_fraction"], 1.0)
+        self.assertIn("within_deme_mating_success", row["reproductive_compatibility"])
+        self.assertIn("between_deme_mating_success", row["reproductive_compatibility"])
+        self.assertIn("cross_species_offspring_count", row["realized_parentage"])
+        self.assertIn("migration_proposal_count", row)
+        self.assertEqual(set(row["standardized_selection_gradients"]) - {"pooled_deme_count", "response"}, {
+            "poker_score", "fecundity", "selfing", "age",
+        })
+
+    def test_selfed_offspring_contributes_two_gametes_to_selection_gradients(self):
+        rng = random.Random(2410)
+        parent_snapshot = [
+            {"individual": "a", "deme": 0, "species": "sp00000000", "poker_score": 0.0,
+             "fecundity": 0.0, "selfing": 0.0, "age": 1.0},
+            {"individual": "b", "deme": 0, "species": "sp00000000", "poker_score": 1.0,
+             "fecundity": 1.0, "selfing": 1.0, "age": 2.0},
+        ]
+        selfed_child = Individual(
+            "selfed-child", random_genome(rng, load_loci=0), birth_generation=1,
+            parents=("a", "a"), birth_mode="selfed",
+        )
+
+        metrics = _reproduction_metrics(parent_snapshot, [selfed_child])
+
+        self.assertEqual(metrics["selfed_offspring_count"], 1)
+        self.assertEqual(
+            sum(row["offspring_count"] for row in metrics["offspring_counts_by_parent"]), 2,
+        )
+        gradients = metrics["standardized_selection_gradients"]
+        self.assertEqual(gradients["pooled_deme_count"], 1)
+        self.assertAlmostEqual(gradients["poker_score"], -1.0)
+        self.assertAlmostEqual(gradients["fecundity"], -1.0)
+
+    def test_resume_uses_checkpoint_when_run_metadata_has_uncommitted_mutable_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = {
+                "seed": 812, "generations": 1,
+                "population": {"demes": 1, "capacity": 6},
+                "demes": [{"name": "a", "founder_authors": []}],
+                "founders": {"directory": _empty_founders(root / "founders")},
+                "climate": {"stack_bb": 25.0, "ante_bb": 0.0, "table_size": 3},
+                "biology": {"load_loci": 0, "base_mutation_rate": 0.0, "hybrid_incompatibility": 0.0},
+                "ecology": {"hands_per_table": 5, "selection_enabled": False,
+                            "adult_survival": 0.9, "senescence": 0.0, "max_age": 100,
+                            "baseline_table_fraction": 0.0, "baseline_zoo": []},
+                "migration": {"rate": 0.0}, "runtime": {"workers": 1},
+                "fossil_count": 0, "events": {},
+            }
+            run = evolve(config, root / "run", play_table=fake_play_table)
+            metadata = json.loads((run / "run.json").read_text(encoding="utf-8"))
+            metadata["config"]["generations"] = 5
+            metadata["config"].setdefault("runtime", {})["workers"] = 2
+            (run / "run.json").write_text(json.dumps(metadata), encoding="utf-8")
+
+            resume_run(run, generations=2, workers=1, play_table=fake_play_table)
+            restored = json.loads((run / "run.json").read_text(encoding="utf-8"))
+            self.assertEqual(restored["config"]["generations"], 2)
+            self.assertEqual(restored["config"]["runtime"]["workers"], 1)
+            self.assertEqual(len((run / "metrics.jsonl").read_text(encoding="utf-8").splitlines()), 2)
+
+    def test_resume_recovers_missing_or_malformed_metadata_and_rejects_conflict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            founders = root / "founders"
+            founders.mkdir()
+            config = {
+                "seed": 2491, "generations": 1,
+                "population": {"demes": 1, "capacity": 6},
+                "demes": [{"name": "a", "founder_authors": []}],
+                "founders": {"directory": str(founders)},
+                "climate": {"stack_bb": 25.0, "ante_bb": 0.0, "table_size": 3},
+                "biology": {"load_loci": 0, "base_mutation_rate": 0.0, "hybrid_incompatibility": 0.0},
+                "ecology": {"hands_per_table": 5, "selection_enabled": False,
+                            "adult_survival": 0.9, "senescence": 0.0, "max_age": 100,
+                            "baseline_table_fraction": 0.0, "baseline_zoo": []},
+                "migration": {"rate": 0.0}, "runtime": {"workers": 1},
+                "fossil_count": 0, "events": {},
+            }
+            run = evolve(config, root / "run", play_table=fake_play_table)
+            metadata_path = run / "run.json"
+            metadata_path.unlink()
+            resume_run(run, generations=2, workers=1, play_table=fake_play_table)
+            restored = json.loads(metadata_path.read_text(encoding="utf-8"))
+            self.assertEqual(restored["seed"], config["seed"])
+            self.assertEqual(restored["config"]["generations"], 2)
+
+            metadata_path.write_text("{bad json", encoding="utf-8")
+            resume_run(run, generations=3, workers=1, play_table=fake_play_table)
+            restored = json.loads(metadata_path.read_text(encoding="utf-8"))
+            self.assertEqual(restored["config"]["generations"], 3)
+            metrics_path = run / "metrics.jsonl"
+            before = metrics_path.read_bytes()
+
+            restored["config"]["climate"]["stack_bb"] = 999.0
+            metadata_path.write_text(json.dumps(restored), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "conflicts with checkpoint run identity"):
+                resume_run(run, play_table=fake_play_table)
+            self.assertEqual(metrics_path.read_bytes(), before)
+
+    def test_atomic_replacements_fsync_parent_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            with patch("evopoker.playground._fsync_directory") as fsync_directory:
+                _write_json_atomic(directory / "run.json", {"seed": 1})
+                _atomic_checkpoint(directory / "checkpoint.pkl", {"version": 1})
+
+            self.assertEqual(fsync_directory.call_count, 2)
+            self.assertEqual([call.args[0] for call in fsync_directory.call_args_list], [directory, directory])
+
+
+if __name__ == "__main__":
+    unittest.main()
